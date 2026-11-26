@@ -1,0 +1,21 @@
+﻿<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Refract Island</title>
+    <link rel="stylesheet" href="/src/island.css" />
+  </head>
+  <body>
+    <main id="island" aria-label="Refract Island" data-phase="hidden">
+      <header class="bar">
+        <nav id="island-nav" aria-label="Island modules"></nav>
+        <button type="button" id="pin" aria-label="Pin Island" aria-pressed="false"></button>
+        <button type="button" id="dismiss" aria-label="Hide Island"></button>
+      </header>
+      <div id="island-content"></div>
+      <div id="island-status" role="status" hidden></div>
+    </main>
+    <script type="module" src="/src/island.ts"></script>
+  </body>
+</html>

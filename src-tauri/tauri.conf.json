@@ -23,7 +23,18 @@
       }
     ],
     "security": {
-      "csp": null,
+      "csp": {
+        "default-src": "'none'",
+        "base-uri": "'none'",
+        "form-action": "'none'",
+        "object-src": "'none'",
+        "script-src": "'self'",
+        "style-src": "'self'",
+        "style-src-attr": "'none'",
+        "connect-src": "ipc: http://ipc.localhost https://api.lrcmux.dev https://lrclib.net https://itunes.apple.com",
+        "img-src": "'self' blob: data: https://i.scdn.co https://i.ytimg.com https://i1.sndcdn.com https://is1-ssl.mzstatic.com https://is2-ssl.mzstatic.com https://is3-ssl.mzstatic.com https://is4-ssl.mzstatic.com https://is5-ssl.mzstatic.com",
+        "media-src": "blob: asset://localhost http://asset.localhost"
+      },
       "assetProtocol": {
         "enable": true,
         "scope": ["$APPDATA/**"]
@@ -33,6 +44,12 @@
   "bundle": {
     "active": true,
     "targets": "all",
+    "windows": {
+      "webviewInstallMode": {
+        "type": "embedBootstrapper",
+        "silent": true
+      }
+    },
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",

@@ -1,0 +1,10 @@
+{
+  "build": {
+    "beforeBuildCommand": "npm run media:windows && npm run build"
+  },
+  "bundle": {
+    "resources": {
+      ".media-runtime-build/": "media-runtime/"
+    }
+  }
+}

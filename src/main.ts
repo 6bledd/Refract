@@ -1,13 +1,24 @@
 import { getCurrentWindow } from '@tauri-apps/api/window';
-import { convertFileSrc, invoke } from '@tauri-apps/api/core';
+import { Channel, convertFileSrc, invoke } from '@tauri-apps/api/core';
+import { chooseLyricMatch, fetchLrcLib, fetchLrcMux, readLyricPreferences, type LyricMatch, type LyricWord } from './lyrics-sources';
+import { recordingKey, recordingKeyFromFilename } from './import-recordings';
+import { setupIslandSettings } from './island-settings';
 
-type SpotifyTrack = {
+type ImportTrack = {
   title: string;
   artists: string;
   spotify_url: string;
+  linked_recording_id?: string;
   artwork_url?: string;
   source_url?: string;
+  source_urls?: string[];
   duration?: number;
+};
+
+type LinkImport = {
+  tracks: ImportTrack[];
+  collection_id?: string;
+  collection_name?: string;
 };
 
 type StreamingSearchTrack = {
@@ -18,6 +29,7 @@ type StreamingSearchTrack = {
   spotify_url?: string;
   artwork_url?: string;
   duration?: number;
+  sources: { provider: 'spotify' | 'youtube' | 'soundcloud'; id?: string; url: string; fallback_eligible: boolean }[];
 };
 
 type DownloadedTrack = {
@@ -42,17 +54,29 @@ type LibraryTrack = {
   path?: string;
   artworkDataUrl?: string;
   artworkUrl?: string;
+  cachedArtworkUrl?: string;
   artworkPromise?: Promise<string | undefined>;
+  artworkRetryAfter?: number;
   duration?: number;
   downloadStatus?: 'queued' | 'downloading' | 'failed';
-  spotifyTrack?: SpotifyTrack;
+  downloadError?: string;
+  importTrack?: ImportTrack;
+  downloadIdentity?: string;
   downloadProvider?: string;
+  playlistRecordingId?: string;
 };
 
 type Playlist = {
   id: string;
   name: string;
   trackIds: string[];
+  spotifyImport?: { id: string; provider: string; tracks: ImportTrack[]; summary?: ImportSummary };
+};
+
+type ImportSummary = {
+  total: number;
+  imported: number;
+  unavailable: { source: ImportTrack; reason: string }[];
 };
 
 function initializeControls() {
@@ -119,6 +143,10 @@ function initializeControls() {
       if (playlistsScreen) playlistsScreen.hidden = nextView !== 'playlists';
       if (lyricsScreen) lyricsScreen.hidden = nextView !== 'lyrics';
       if (changedView) animatePanel(showLibrary ? playerGrid : showQueue ? queueScreen : nextView === 'playlists' ? playlistsScreen : lyricsScreen);
+      if (changedView && nextView === 'lyrics') {
+        updateLyrics(audio?.currentTime ?? 0);
+        scrollToLyricLine(false);
+      }
     });
   });
 
@@ -194,6 +222,7 @@ function initializeControls() {
   };
   const settingsTabs = [...document.querySelectorAll<HTMLButtonElement>('[data-settings-tab]')];
   const settingsTabNav = document.getElementById('settings-tabs');
+  const settingsScrollContent = settingsDialog?.querySelector('.settings-scroll-content');
   let settingsTabAnimationTimeout = 0;
   const activateSettingsTab = (name: string, animate = false) => {
     const activeIndex = settingsTabs.findIndex((tab) => tab.dataset.settingsTab === name);
@@ -217,6 +246,7 @@ function initializeControls() {
       panel.hidden = panel.dataset.settingsPanel !== name;
       if (animate && changedTab && !panel.hidden) animatePanel(panel);
     });
+    if (changedTab && settingsScrollContent) settingsScrollContent.scrollTop = 0;
   };
   settingsTabs.forEach((tab) => tab.addEventListener('click', () => activateSettingsTab(tab.dataset.settingsTab ?? 'appearance', true)));
   const videoElement = document.getElementById('app-background-video') as HTMLVideoElement | null;
@@ -398,9 +428,7 @@ function initializeControls() {
     storeSetting('glass-player-discord-presence', String(discordPresenceEnabled));
     refreshDiscordPresence(discordPresenceEnabled && !!audio && !audio.paused);
   });
-  document.getElementById('reset-settings')?.addEventListener('click', () => {
-    sourceControl?.querySelector<HTMLButtonElement>('[data-value="auto"]')?.click();
-    formatControl?.querySelector<HTMLButtonElement>('[data-value="m4a"]')?.click();
+  document.getElementById('reset-blur-transparency')?.addEventListener('click', () => {
     const defaults: Array<[string, number]> = [
       ['ui-transparency', 88],
       ['background-transparency', 0],
@@ -413,17 +441,6 @@ function initializeControls() {
       input.value = String(value);
       input.dispatchEvent(new Event('input', { bubbles: true }));
     });
-    if (ambientGlowToggle) {
-      ambientGlowToggle.checked = true;
-      ambientGlowToggle.dispatchEvent(new Event('change', { bubbles: true }));
-    }
-    if (discordPresenceToggle) {
-      discordPresenceToggle.checked = false;
-      discordPresenceToggle.dispatchEvent(new Event('change', { bubbles: true }));
-    }
-    if (videoSelect) videoSelect.value = '';
-    removeSetting('glass-player-background-video');
-    activateBackgroundVideo('');
   });
 
   const spotifyInput = document.getElementById('spotify-link') as HTMLInputElement | null;
@@ -434,22 +451,24 @@ function initializeControls() {
   const storageStatus = document.getElementById('storage-status');
   const downloadAllRow = document.getElementById('download-all-row') as HTMLDivElement | null;
   const downloadAllButton = document.getElementById('download-all') as HTMLButtonElement | null;
-  let loadedSpotifyTracks: SpotifyTrack[] = [];
+  const cancelPlaylistImportButton = document.getElementById('cancel-playlist-import') as HTMLButtonElement | null;
+  let loadedLinkImport: LinkImport | undefined;
 
-  const renderSpotifyResults = (tracks: SpotifyTrack[]) => {
+  const renderImportResults = (result: LinkImport) => {
     if (!spotifyResults) return;
-    loadedSpotifyTracks = tracks;
-    if (downloadAllRow) downloadAllRow.hidden = tracks.length < 2;
-    spotifyResults.replaceChildren(...tracks.map((track) => {
+    loadedLinkImport = result;
+    if (downloadAllRow) downloadAllRow.hidden = !result.collection_id;
+    spotifyResults.replaceChildren(...result.tracks.map((track) => {
       const card = document.createElement('article');
       card.className = 'spotify-result';
       const heading = document.createElement('strong');
       heading.textContent = track.title;
       const byline = document.createElement('span');
-      byline.textContent = track.artists || 'Spotify track';
+      byline.textContent = track.artists || (track.linked_recording_id?.startsWith('soundcloud:') ? 'SoundCloud'
+        : track.linked_recording_id ? 'YouTube Music' : 'Spotify');
       const links = document.createElement('div');
       links.className = 'service-links';
-      const services = [
+      const services = track.linked_recording_id ? [['Download', 'auto']] : [
         ['SoundCloud', 'soundcloud'],
         ['YouTube Music', 'youtube-music'],
         ['YouTube', 'youtube'],
@@ -459,7 +478,7 @@ function initializeControls() {
         link.type = 'button';
         link.className = 'service-link';
         link.textContent = name;
-        link.addEventListener('click', () => enqueueSpotifyDownload(track, provider));
+        link.addEventListener('click', () => enqueueLinkDownload(track, provider));
         links.append(link);
       }
       card.append(heading, byline, links);
@@ -467,35 +486,35 @@ function initializeControls() {
     }));
   };
 
-  const searchSpotifyLink = async () => {
+  const searchImportLink = async () => {
     const url = spotifyInput?.value.trim();
     if (!url || !spotifySearch || spotifySearch.disabled) return;
     spotifySearch.disabled = true;
     spotifySearch.classList.add('is-loading');
     spotifySearch.setAttribute('aria-busy', 'true');
     spotifySearch.textContent = 'Searching…';
-    if (searchStatus) searchStatus.textContent = 'Searching Spotify…';
+    if (searchStatus) searchStatus.textContent = 'Checking link…';
     spotifyResults?.replaceChildren();
-    loadedSpotifyTracks = [];
+    loadedLinkImport = undefined;
     if (downloadAllRow) downloadAllRow.hidden = true;
     try {
-      const tracks = await invoke<SpotifyTrack[]>('inspect_spotify_link', { url });
-      renderSpotifyResults(tracks);
-      if (searchStatus) searchStatus.textContent = tracks.length > 1
-        ? `Found ${tracks.length} tracks. Choose a provider or download the playlist.`
-        : `Found ${tracks.length} track. Choose a provider to download it.`;
+      const result = await invoke<LinkImport>('inspect_import_link', { url });
+      renderImportResults(result);
+      if (searchStatus) searchStatus.textContent = result.collection_id
+        ? `Found ${result.tracks.length} tracks in ${result.collection_name || 'this collection'}. Import it into Playlists.`
+        : result.tracks[0]?.linked_recording_id ? 'Ready to download the linked track.' : 'Choose a provider to download this track.';
     } catch (error) {
       if (searchStatus) searchStatus.textContent = String(error);
     } finally {
       spotifySearch.disabled = false;
       spotifySearch.classList.remove('is-loading');
       spotifySearch.removeAttribute('aria-busy');
-      spotifySearch.textContent = 'Search Spotify';
+      spotifySearch.textContent = 'Check link';
     }
   };
-  spotifySearch?.addEventListener('click', () => void searchSpotifyLink());
+  spotifySearch?.addEventListener('click', () => void searchImportLink());
   spotifyInput?.addEventListener('keydown', (event) => {
-    if (event.key === 'Enter') void searchSpotifyLink();
+    if (event.key === 'Enter') void searchImportLink();
   });
 
   const audio = document.getElementById('audio-player') as HTMLAudioElement | null;
@@ -503,6 +522,9 @@ function initializeControls() {
   const importButton = document.getElementById('import-audio');
   const libraryFilter = document.getElementById('library-filter') as HTMLInputElement | null;
   const library = document.getElementById('library-list');
+  library?.addEventListener('scroll', () => {
+    library.classList.toggle('is-scrolled', library.scrollTop > 0);
+  }, { passive: true });
   const queueList = document.getElementById('queue-list');
   const title = document.getElementById('track-title');
   const artist = document.getElementById('track-artist');
@@ -560,136 +582,312 @@ function initializeControls() {
         : '',
     }).catch((error: unknown) => console.error('Could not update Discord Rich Presence:', error));
   };
-  type LyricWord = { text: string; start: number; end: number; line: number };
   const lyricWordList = document.getElementById('lyrics-word-list');
   const lyricStatus = document.getElementById('lyrics-status');
   const lyricHeading = document.getElementById('lyrics-track-heading');
+  const lyricControls = document.getElementById('lyric-controls');
+  const lyricSourceSelect = document.querySelector<HTMLSelectElement>('#lyric-source-select');
+  const lyricSourceAvailability = document.getElementById('lyric-source-availability');
+  const lyricSourceMessage = document.getElementById('lyric-source-message');
+  const lyricOffsetValue = document.getElementById('lyric-offset-value');
+  const lyricOffsetReset = document.querySelector<HTMLButtonElement>('#lyric-offset-reset');
+  const lyricStyleSelect = document.querySelector<HTMLSelectElement>('#lyric-style-select');
+  const lyricStyleKey = 'glass-player-lyric-style';
+  const lyricReducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
+  let lyricStyle = 'classic';
   let lyricWords: LyricWord[] = [];
   let lyricWordElements: HTMLElement[] = [];
   let lyricLineElements: HTMLElement[] = [];
-  let activeLyricWord = -1;
   let activeLyricLine = -1;
-  let lyricRequestId = 0;
+  let glowingLyricWords = new Set<number>();
+  let lyricRequest: AbortController | undefined;
+  let lyricPreferencesKey = '';
+  let lyricPreferences = readLyricPreferences('');
+  let lyricMatches: LyricMatch[] = [];
+  let automaticLyricMatch: LyricMatch | undefined;
   const playlistTrackId = (track: LibraryTrack) => {
+    if (track.playlistRecordingId) return track.playlistRecordingId;
     if (track.file) return `local:${track.file.name}:${track.file.size}:${track.file.lastModified}`;
     const metadataKey = `${track.artist.trim()}\u0000${track.title.trim()}`.normalize('NFKC').toLocaleLowerCase();
     return `track:${metadataKey}`;
   };
+  const tracksForPlaylist = (playlist?: Playlist) => {
+    const indexed = tracks.map((track, index) => ({ track, index }));
+    if (!playlist) {
+      const standalone = indexed.filter(({ track }) => !track.playlistRecordingId);
+      const paths = new Set(standalone.map(({ track }) => track.path));
+      const recordings = new Set(standalone.map(({ track }) => track.downloadIdentity));
+      return indexed.filter(({ track }) => !track.playlistRecordingId ||
+        (!!track.path && !track.downloadStatus && !paths.has(track.path) &&
+          !recordings.has(track.playlistRecordingId)));
+    }
+    const byId = new Map(indexed.map((entry) => [playlistTrackId(entry.track), entry]));
+    return playlist.trackIds.flatMap((id) => {
+      const entry = byId.get(id);
+      return entry ? [entry] : [];
+    });
+  };
   const savePlaylists = () => {
-    storeSetting(playlistStorageKey, JSON.stringify(playlists));
+    const batch = activePlaylistImport;
+    const saved = batch ? playlists.map((playlist) => playlist.id === batch.playlistId ? {
+      ...playlist,
+      trackIds: playlist.trackIds.filter((id) => !batch.pendingIds.has(id) || batch.initialIds.has(id)),
+    } : playlist) : playlists;
+    storeSetting(playlistStorageKey, JSON.stringify(saved));
     storeSetting(playlistSelectionKey, selectedPlaylistId);
   };
-  const loadLyrics = async (track: LibraryTrack) => {
-    const requestId = ++lyricRequestId;
-    lyricWords = [];
+  const renderLyricMatch = (match?: LyricMatch) => {
+    lyricWords = match?.words ?? [];
     lyricWordElements = [];
     lyricLineElements = [];
-    activeLyricWord = -1;
     activeLyricLine = -2;
-    if (lyricHeading) lyricHeading.textContent = `${track.title}${track.artist ? ` · ${track.artist}` : ''}`;
-    if (lyricWordList) lyricWordList.replaceChildren();
-    if (lyricStatus) lyricStatus.textContent = 'Checking for verified word timings…';
-    const controller = new AbortController();
-    const timeout = window.setTimeout(() => controller.abort(), 25_000);
-    try {
-      if (!track.duration || !Number.isFinite(track.duration)) throw new Error('Waiting for the track duration before checking lyrics.');
-      const query = new URLSearchParams({
-        title: track.title,
-        artist: track.artist,
-        duration: String(Math.round(track.duration)),
-        level: 'word',
-        strict: 'true',
-        format: 'json',
-      });
-      const response = await fetch(`https://api.lrcmux.dev/get?${query}`, { signal: controller.signal });
-      if (requestId !== lyricRequestId) return;
-      if (!response.ok) {
-        if (response.status === 400 || response.status === 404) throw new Error('No verified word-synchronized lyrics found for this recording.');
-        throw new Error(response.status === 429 ? 'Lyrics lookup is rate limited. Try again in a moment.' : `Lyrics lookup failed (${response.status}).`);
+    glowingLyricWords.clear();
+    if (!lyricWordList) return;
+    const fragment = document.createDocumentFragment();
+    lyricWords.forEach((word, index) => {
+      let line = lyricLineElements[word.line];
+      if (!line) {
+        line = document.createElement('p');
+        line.className = 'lyrics-line';
+        line.classList.toggle('has-line-timing', !!word.lineOnly);
+        lyricLineElements[word.line] = line;
+        fragment.append(line);
       }
-      const result = await response.json() as {
-        track?: { title?: string; artist?: string; duration?: number };
-        meta?: { level?: string; source?: { name?: string } };
-        lines?: Array<{ words?: Array<{ text?: string; start?: number; end?: number }> }>;
-      };
-      const normalizeMatch = (value: string) => value.normalize('NFKC').toLocaleLowerCase().replace(/[^\p{L}\p{N}]/gu, '');
-      const exactTitle = !!result.track?.title && normalizeMatch(result.track.title) === normalizeMatch(track.title);
-      const exactArtist = !!result.track?.artist && normalizeMatch(result.track.artist) === normalizeMatch(track.artist);
-      const exactDuration = typeof result.track?.duration === 'number' && Math.abs(result.track.duration - track.duration) <= 2;
-      if (!exactTitle || !exactArtist || !exactDuration || result.meta?.level !== 'word') {
-        throw new Error('No exact, word-synchronized lyrics match was found for this recording.');
-      }
-      lyricWords = (result.lines ?? []).flatMap((line, lineIndex) => (line.words ?? []).map((word) => ({
-        text: word.text ?? '',
-        start: typeof word.start === 'number' ? word.start / 1000 : Number.NaN,
-        end: typeof word.end === 'number' ? word.end / 1000 : Number.NaN,
-        line: lineIndex,
-      }))).filter((word) => word.text.length > 0 && Number.isFinite(word.start) && Number.isFinite(word.end) && word.end > word.start);
-      if (!lyricWords.length) throw new Error('The word timing data for this track is incomplete.');
-      if (lyricWordList) {
-        const fragment = document.createDocumentFragment();
-        let lineElement: HTMLParagraphElement | null = null;
-        let previousLine = -1;
-        lyricWords.forEach((word, index) => {
-          if (word.line !== previousLine) {
-            lineElement = document.createElement('p');
-            lineElement.className = 'lyrics-line';
-            fragment.append(lineElement);
-            previousLine = word.line;
-            lyricLineElements[word.line] = lineElement;
-          }
-          const element = document.createElement('span');
-          element.className = 'lyrics-word';
-          element.textContent = word.text;
-          lineElement?.append(element);
-          lyricWordElements[index] = element;
-        });
-        lyricWordList.replaceChildren(fragment);
-      }
-      if (lyricStatus) lyricStatus.textContent = '';
-      updateLyrics(audio?.currentTime ?? 0);
-    } catch (error) {
-      if (requestId !== lyricRequestId) return;
-      lyricWords = [];
-      lyricWordElements = [];
-      lyricLineElements = [];
-      activeLyricLine = -2;
-      if (lyricWordList) lyricWordList.replaceChildren();
-      if (lyricStatus) lyricStatus.textContent = error instanceof Error && error.name === 'AbortError' ? 'Lyrics lookup timed out.' : String(error).replace(/^Error: /, '');
-    } finally {
-      window.clearTimeout(timeout);
-    }
+      const element = document.createElement('span');
+      element.className = 'lyrics-word';
+      element.textContent = word.text;
+      line.append(element);
+      lyricWordElements[index] = element;
+    });
+    lyricWordList.replaceChildren(fragment);
+    lyricWordList.scrollTop = 0;
+    updateLyrics(audio?.currentTime ?? 0);
+    scrollToLyricLine(false);
+    audio?.dispatchEvent(new Event('refract-lyrics-change'));
   };
-  const updateLyrics = (time: number) => {
-    let nextActive = -1;
+
+  const resetLyricLookup = (track?: LibraryTrack) => {
+    lyricRequest?.abort();
+    lyricRequest = undefined;
+    lyricPreferencesKey = '';
+    lyricMatches = [];
+    automaticLyricMatch = undefined;
+    if (lyricControls) lyricControls.hidden = true;
+    if (lyricSourceAvailability) lyricSourceAvailability.hidden = true;
+    renderLyricMatch();
+    if (lyricHeading) lyricHeading.textContent = track ? `${track.title}${track.artist ? ` · ${track.artist}` : ''}` : 'Lyrics';
+    if (lyricStatus) lyricStatus.textContent = track ? 'Looking up synchronized lyrics…' : '';
+  };
+
+  const updateLyricOffsetControl = () => {
+    const offset = lyricPreferences.offset;
+    if (lyricOffsetValue) lyricOffsetValue.textContent = `${offset > 0 ? '+' : ''}${offset.toFixed(1)} s`;
+    if (lyricOffsetReset) lyricOffsetReset.disabled = offset === 0;
+  };
+
+  const describeLyricMatch = (match: LyricMatch) => {
+    const provider = match.source === 'lrcmux' && match.provider !== 'LRCMux' ? `LRCMux · ${match.provider}` : match.provider;
+    return `${provider} (${match.level === 'word' ? 'word sync' : 'line sync'})`;
+  };
+
+  const loadLyrics = async (track: LibraryTrack) => {
+    resetLyricLookup(track);
+    if (!track.duration || !Number.isFinite(track.duration) || track.duration <= 0) {
+      if (lyricStatus) lyricStatus.textContent = 'Waiting for the track duration before checking lyrics.';
+      return;
+    }
+    const recording = { title: track.title, artist: track.artist, duration: track.duration };
+    const identity = track.path ? `file:${track.path}` : playlistTrackId(track);
+    lyricPreferencesKey = `glass-player-lyric-preferences:${identity}:${Math.round(recording.duration)}`;
+    lyricPreferences = readLyricPreferences(readSetting(lyricPreferencesKey, ''));
+    updateLyricOffsetControl();
+
+    const controller = new AbortController();
+    lyricRequest = controller;
+    const results = await Promise.allSettled([
+      fetchLrcMux(recording, AbortSignal.any([controller.signal, AbortSignal.timeout(15_000)])),
+      fetchLrcLib(recording, AbortSignal.any([controller.signal, AbortSignal.timeout(12_000)]),
+        (duration) => invoke('lookup_lrclib', { title: recording.title, artist: recording.artist, duration })),
+    ]);
+    if (lyricRequest !== controller) return;
+    lyricMatches = results.flatMap((result) => result.status === 'fulfilled' && result.value ? [result.value] : []);
+    automaticLyricMatch = chooseLyricMatch(lyricMatches, recording);
+    const selected = chooseLyricMatch(lyricMatches, recording, lyricPreferences.source);
+    if (!selected || !automaticLyricMatch) {
+      if (lyricStatus) lyricStatus.textContent = results.some((result) => result.status === 'rejected')
+        ? 'Synchronized lyrics are unavailable right now.'
+        : 'No synchronized lyrics match this recording.';
+      return;
+    }
+
+    if (lyricSourceSelect) {
+      lyricSourceSelect.replaceChildren(
+        new Option(`Automatic · ${describeLyricMatch(automaticLyricMatch)}`, 'auto'),
+        ...lyricMatches.map((match) => new Option(describeLyricMatch(match), match.source)),
+      );
+      lyricSourceSelect.value = selected.source === lyricPreferences.source ? selected.source : 'auto';
+    }
+    if (lyricControls) lyricControls.hidden = false;
+    if (lyricSourceAvailability && lyricSourceMessage && lyricMatches.length === 1) {
+      const missingIndex = selected.source === 'lrcmux' ? 1 : 0;
+      const missingName = missingIndex === 1 ? 'LRCLIB' : 'LRCMux';
+      lyricSourceMessage.textContent = results[missingIndex].status === 'rejected'
+        ? `${missingName} lookup failed.`
+        : `${missingName} has no synced match for this recording.`;
+      lyricSourceAvailability.hidden = false;
+    }
+    if (lyricStatus) lyricStatus.textContent = !lyricPreferences.source || selected.source === lyricPreferences.source
+      ? ''
+      : 'Saved lyrics source unavailable. Using the automatic source.';
+    renderLyricMatch(selected);
+  };
+
+  const saveLyricPreferences = () => {
+    if (lyricPreferencesKey) storeSetting(lyricPreferencesKey, JSON.stringify(lyricPreferences));
+  };
+
+  lyricSourceSelect?.addEventListener('change', () => {
+    const source = lyricSourceSelect.value;
+    const manual = lyricMatches.find((match) => match.source === source);
+    const match = manual ?? automaticLyricMatch;
+    if (!match) return;
+    lyricPreferences.source = manual?.source;
+    saveLyricPreferences();
+    if (lyricStatus) lyricStatus.textContent = '';
+    renderLyricMatch(match);
+  });
+
+  const setLyricOffset = (offset: number) => {
+    if (!lyricWords.length || !Number.isSafeInteger(offset * 2)) return;
+    lyricPreferences.offset = offset;
+    saveLyricPreferences();
+    updateLyricOffsetControl();
+    updateLyrics(audio?.currentTime ?? 0);
+    scrollToLyricLine(false);
+    audio?.dispatchEvent(new Event('refract-lyrics-change'));
+  };
+  document.getElementById('lyric-offset-earlier')?.addEventListener('click', () => setLyricOffset(lyricPreferences.offset - 0.5));
+  document.getElementById('lyric-offset-later')?.addEventListener('click', () => setLyricOffset(lyricPreferences.offset + 0.5));
+  lyricOffsetReset?.addEventListener('click', () => setLyricOffset(0));
+  document.getElementById('lyric-source-retry')?.addEventListener('click', () => {
+    const track = tracks[currentTrack];
+    if (track) void loadLyrics(track);
+  });
+  const scrollToLyricLine = (smooth: boolean) => {
+    if (!lyricWordList || lyricsScreen?.hidden) return;
+    const line = lyricLineElements[activeLyricLine];
+    // Layout offsets keep the scroll target steady during the floating animation.
+    const top = line ? line.offsetTop + (line.offsetHeight - lyricWordList.clientHeight) / 2 : 0;
+    lyricWordList.scrollTo({ top, behavior: smooth && !lyricReducedMotion.matches ? 'smooth' : 'instant' });
+  };
+  const updateLyrics = (playbackTime: number) => {
+    if (lyricsScreen?.hidden || !lyricWords.length) return;
+    const time = playbackTime - lyricPreferences.offset;
     let latestStarted = -1;
     for (let index = 0; index < lyricWords.length; index += 1) {
       if (time >= lyricWords[index].start) latestStarted = index;
-      if (time >= lyricWords[index].start && time < lyricWords[index].end) { nextActive = index; break; }
     }
-    const focusWord = nextActive >= 0 ? nextActive : latestStarted;
-    const nextLine = focusWord >= 0 ? lyricWords[focusWord].line : -1;
-    const wordChanged = nextActive !== activeLyricWord;
-    if (!wordChanged && nextLine === activeLyricLine) return;
-    activeLyricWord = nextActive;
-    if (wordChanged) {
-      lyricWordElements.forEach((element, index) => {
-        element.classList.toggle('is-active', index === nextActive);
-        element.classList.toggle('is-past', nextActive >= 0 && index < nextActive);
-      });
-    }
-    if (nextLine !== activeLyricLine) {
+    const nextLine = latestStarted >= 0 ? lyricWords[latestStarted].line : -1;
+    const classic = lyricStyle === 'classic';
+    const lineChanged = nextLine !== activeLyricLine;
+    if (lineChanged) {
       activeLyricLine = nextLine;
       lyricLineElements.forEach((element, lineIndex) => {
-        const distance = nextLine >= 0 ? Math.abs(lineIndex - nextLine) : lineIndex + 1;
-        element.style.filter = `blur(${Math.min(distance * 0.9, 4)}px)`;
-        element.style.opacity = String(Math.max(0.2, 1 - distance * 0.18));
-        element.style.transform = `scale(${Math.max(0.94, 1 - distance * 0.015)})`;
-        element.classList.toggle('is-current', lineIndex === nextLine);
+        const distance = nextLine >= 0 ? Math.abs(lineIndex - nextLine) : Number.POSITIVE_INFINITY;
+        element.classList.toggle('is-current', distance === 0);
+        element.classList.toggle('is-nearby', distance === 1);
+        if (classic) {
+          const classicDistance = nextLine >= 0 ? distance : lineIndex + 1;
+          element.style.setProperty('--classic-blur', `${Math.min(classicDistance * 0.9, 4)}px`);
+          element.style.setProperty('--classic-opacity', String(Math.max(0.2, 1 - classicDistance * 0.18)));
+          element.style.setProperty('--classic-scale', String(Math.max(0.94, 1 - classicDistance * 0.015)));
+        }
       });
-      if (nextLine >= 0) lyricLineElements[nextLine]?.scrollIntoView({ behavior: 'smooth', block: 'center' });
     }
+    const nextGlowing = new Set<number>();
+    const ease = (progress: number) => {
+      const clamped = Math.max(0, Math.min(1, progress));
+      return clamped * clamped * (3 - 2 * clamped);
+    };
+    const handoff = (left: LyricWord, right: LyricWord) => {
+      const gap = right.start - left.end;
+      if (left.lineOnly || right.lineOnly || left.line !== right.line || gap < -0.04 || gap > 0.10) return undefined;
+      const center = (left.end + right.start) / 2;
+      // Cover the whole gap and ease into both words, even on very short syllables.
+      const halfWidth = Math.max(0, gap / 2) +
+        Math.min(0.09, (left.end - left.start) * 0.45, (right.end - right.start) * 0.45);
+      return ease((time - center + halfWidth) / (2 * halfWidth));
+    };
+    let firstWord = 0;
+    let afterLastWord = lyricWords.length;
+    if (!classic) {
+      firstWord = Math.max(0, latestStarted);
+      afterLastWord = firstWord;
+      if (latestStarted >= 0 && lyricStyle !== 'focus') {
+        while (firstWord > 0 && lyricWords[firstWord - 1].line === nextLine) firstWord -= 1;
+        afterLastWord = latestStarted + 1;
+      }
+    }
+    for (let index = firstWord; index < afterLastWord; index += 1) {
+      const word = lyricWords[index];
+      if (word.lineOnly) continue;
+      if (!classic) {
+        if (time < word.start) continue;
+        const progress = lyricReducedMotion.matches ? 1 : Math.min(1, (time - word.start) / (word.end - word.start));
+        const style = lyricWordElements[index]?.style;
+        const sweep = `${(progress * 100).toFixed(1)}%`;
+        if (style && style.getPropertyValue('--lyric-sweep') !== sweep) {
+          style.setProperty('--lyric-sweep', sweep);
+          if (lyricStyle !== 'karaoke') style.setProperty('--lyric-glow', progress.toFixed(3));
+        }
+        nextGlowing.add(index);
+        continue;
+      }
+      // Allow for the longest bridged gap plus the easing inside the adjacent word.
+      const trailDuration = 0.36;
+      if (time < word.start - 0.19 || time > word.end + trailDuration) continue;
+      const previous = lyricWords[index - 1];
+      const next = lyricWords[index + 1];
+      const fade = Math.min(0.14, (word.end - word.start) * 0.45);
+      const enter = (previous && handoff(previous, word)) ?? ease((time - word.start) / fade);
+      const leave = (next && handoff(word, next)) ?? ease((time - word.end + fade) / fade);
+      const strength = enter * (1 - leave);
+      const sweep = Math.max(0, Math.min(1, (time - word.start) / (word.end - word.start)));
+      const trail = sweep > 0 ? 1 - ease((time - word.end) / trailDuration) : 0;
+      if (strength > 0 || trail > 0) {
+        nextGlowing.add(index);
+        const style = lyricWordElements[index]?.style;
+        style?.setProperty('--lyric-glow', String(Math.min(1, Math.sqrt(strength) * 1.3)));
+        style?.setProperty('--lyric-trail', String(trail));
+        style?.setProperty('--lyric-sweep', `${sweep * 100}%`);
+      }
+    }
+    for (const index of glowingLyricWords) {
+      if (nextGlowing.has(index)) continue;
+      lyricWordElements[index]?.removeAttribute('style');
+    }
+    glowingLyricWords = nextGlowing;
+    if (lineChanged) scrollToLyricLine(true);
   };
+  const applyLyricStyle = (value: string) => {
+    lyricStyle = Array.from(lyricStyleSelect?.options ?? []).some((option) => option.value === value) ? value : 'classic';
+    if (lyricStyleSelect) lyricStyleSelect.value = lyricStyle;
+    if (lyricsScreen) lyricsScreen.dataset.lyricStyle = lyricStyle;
+    glowingLyricWords.forEach((index) => lyricWordElements[index]?.removeAttribute('style'));
+    glowingLyricWords.clear();
+    activeLyricLine = -2;
+    updateLyrics(audio?.currentTime ?? 0);
+  };
+  applyLyricStyle(readSetting(lyricStyleKey, 'classic'));
+  lyricStyleSelect?.addEventListener('change', () => {
+    applyLyricStyle(lyricStyleSelect.value);
+    storeSetting(lyricStyleKey, lyricStyle);
+  });
+  lyricReducedMotion.addEventListener('change', () => {
+    updateLyrics(audio?.currentTime ?? 0);
+    scrollToLyricLine(false);
+  });
+  if (lyricWordList) new ResizeObserver(() => scrollToLyricLine(false)).observe(lyricWordList);
   let streamingSearchQuery = '';
   let streamingSearchStatus = '';
   let streamingSearchResults: StreamingSearchTrack[] = [];
@@ -869,21 +1067,28 @@ function initializeControls() {
     new ResizeObserver(() => drawArtworkVisualizer()).observe(visualizerCanvas);
   }
 
+  let coverTintSource = '';
   const setIdleBackground = () => {
+    coverTintSource = '';
+    if (audio) delete audio.dataset.coverTint;
     document.body.style.removeProperty('--album-cover');
     document.body.style.removeProperty('--album-glow');
     document.body.classList.remove('has-album-cover');
   };
 
   const lookupItunesArtwork = async (artistName: string, titleName: string): Promise<string | undefined> => {
+    if (!artistName.trim() || !titleName.trim()) return undefined;
     const term = `${artistName} ${titleName}`.trim();
-    if (!term) return undefined;
     try {
-      const params = new URLSearchParams({ term, entity: 'song', limit: '1' });
-      const response = await fetch(`https://itunes.apple.com/search?${params}`);
+      const params = new URLSearchParams({ term, entity: 'song', limit: '12' });
+      const response = await fetch(`https://itunes.apple.com/search?${params}`, { signal: AbortSignal.timeout(4000) });
       if (!response.ok) return undefined;
-      const result = await response.json() as { results?: Array<{ artworkUrl100?: string }> };
-      const artworkUrl = result.results?.[0]?.artworkUrl100;
+      const result = await response.json() as { results?: Array<{ artistName?: string; trackName?: string; artworkUrl100?: string }> };
+      const normalize = (value = '') => value.normalize('NFKC').trim().replace(/\s+/gu, ' ').toLowerCase();
+      const matching = new Set(result.results?.filter((candidate) =>
+        normalize(candidate.artistName) === normalize(artistName) && normalize(candidate.trackName) === normalize(titleName))
+        .map((candidate) => candidate.artworkUrl100).filter(Boolean));
+      const artworkUrl = matching.size === 1 ? matching.values().next().value : undefined;
       return artworkUrl?.replace(/\d+x\d+bb/, '1200x1200bb') ?? artworkUrl;
     } catch {
       return undefined;
@@ -896,15 +1101,20 @@ function initializeControls() {
     artwork.style.backgroundImage = `url("${coverUrl}")`;
     artwork.classList.add('has-artwork');
     audio.dataset.cover = coverUrl;
-    if (!audio.paused) applyAmbientCover(coverUrl);
+    applyAmbientCover(coverUrl);
   };
 
   const applyAmbientCover = (coverUrl: string) => {
+    if (coverTintSource !== coverUrl) {
+      coverTintSource = coverUrl;
+      if (audio) delete audio.dataset.coverTint;
+    }
     document.body.style.setProperty('--album-cover', `url("${coverUrl}")`);
     document.body.classList.add('has-album-cover');
     const image = new Image();
     image.crossOrigin = 'anonymous';
     image.onload = () => {
+      if (audio?.dataset.cover !== coverUrl) return;
       try {
         const canvas = document.createElement('canvas');
         canvas.width = 24;
@@ -925,6 +1135,7 @@ function initializeControls() {
         const averageRed = Math.round(red / count);
         const averageGreen = Math.round(green / count);
         const averageBlue = Math.round(blue / count);
+        if (audio) audio.dataset.coverTint = `${averageRed} ${averageGreen} ${averageBlue}`;
         visualizerColor = {
           red: Math.round(averageRed * 0.68 + 255 * 0.32),
           green: Math.round(averageGreen * 0.68 + 255 * 0.32),
@@ -984,7 +1195,7 @@ function initializeControls() {
     }
     seekFrameTime = frameTime;
     estimatedPlaybackTime = Math.max(0, Math.min(audio.duration, estimatedPlaybackTime));
-    updateLyrics(estimatedPlaybackTime);
+    updateLyrics(audio.currentTime);
     const progress = (estimatedPlaybackTime / audio.duration) * 100;
     if (!seek.matches(':active')) seek.value = String(progress);
     updateSeekVisual(seek.matches(':active') ? Number(seek.value) : progress);
@@ -1074,28 +1285,38 @@ function initializeControls() {
   };
 
   const selectTrack = async (index: number, playlistId: string | null = null) => {
-    if (!audio || !tracks.length) return;
+    const track = tracks[index];
+    if (!audio || !track || clearingDownloads || track.downloadStatus || !(track.file || track.path)) return;
+    const sameTrack = tracks[currentTrack] === track;
+    const playlistChanged = activePlaybackPlaylistId !== playlistId;
+    const previousCover = trackCover(track);
     activePlaybackPlaylistId = playlistId;
-    currentTrack = (index + tracks.length) % tracks.length;
-    const track = tracks[currentTrack];
+    currentTrack = index;
     refreshDiscordPresence(true);
-    setIdleBackground();
     if (seek) seek.value = '0';
     updateSeekVisual(0);
+    resetLyricLookup(track);
     audio.src = track.file ? URL.createObjectURL(track.file) : convertFileSrc(track.path!);
     if (title) title.textContent = track.title;
     if (artist) artist.textContent = [track.artist || 'LOCAL AUDIO', formatDuration(track.duration)].filter(Boolean).join(' · ');
-    if (artwork) {
+    if (previousCover) applyTrackArtwork(previousCover);
+    else if (!sameTrack && artwork) {
       artwork.textContent = 'Loading artwork...';
       artwork.style.removeProperty('background-image');
       artwork.classList.remove('has-artwork');
+      setIdleBackground();
     }
-    delete audio.dataset.cover;
-    const selectedIndex = currentTrack;
+    if (!previousCover) delete audio.dataset.cover;
     void ensureTrackArtwork(track).then((coverUrl) => {
-      renderLibrary();
-      if (coverUrl && currentTrack === selectedIndex) applyTrackArtwork(coverUrl);
-      else if (!coverUrl && currentTrack === selectedIndex && artwork) artwork.textContent = '';
+      if (playlistChanged || coverUrl !== previousCover) renderLibrary();
+      if (tracks[currentTrack] !== track) return;
+      if (coverUrl && coverUrl !== previousCover) applyTrackArtwork(coverUrl);
+      else if (!coverUrl && artwork) {
+        artwork.textContent = 'Artwork appears here';
+        artwork.style.removeProperty('background-image');
+        artwork.classList.remove('has-artwork');
+        setIdleBackground();
+      }
     });
     void startArtworkVisualizer();
     await audio.play().catch((error: unknown) => console.error('Could not play audio:', error));
@@ -1107,13 +1328,13 @@ function initializeControls() {
     const libraryPlaylist = playlists.find((playlist) => playlist.id === libraryPlaylistId);
     if (libraryHeading) libraryHeading.textContent = libraryPlaylist?.name ?? 'Library';
     if (libraryPlaylistClear) libraryPlaylistClear.hidden = !libraryPlaylist;
-    const makeTrackButton = (track: LibraryTrack, index: number) => {
+    const makeTrackButton = (track: LibraryTrack, index: number, playlistId: string | null) => {
       const card = document.createElement('div');
       card.className = `library-track${track.downloadStatus ? ` is-${track.downloadStatus}` : ''}`;
       const cover = document.createElement('span');
       cover.className = 'library-track-cover';
       cover.setAttribute('aria-hidden', 'true');
-      const coverUrl = track.artworkDataUrl ?? track.artworkUrl;
+      const coverUrl = trackCover(track);
       if (coverUrl) { cover.style.backgroundImage = `url("${coverUrl}")`; cover.classList.add('has-cover'); }
       else cover.textContent = '?';
       const label = document.createElement('span');
@@ -1127,39 +1348,49 @@ function initializeControls() {
       info.append(label, byline);
       const duration = document.createElement('span');
       duration.className = 'library-track-duration';
-      duration.textContent = track.downloadStatus === 'queued' ? 'Queued' : track.downloadStatus === 'downloading' ? 'Downloading' : track.downloadStatus === 'failed' ? 'Failed' : formatDuration(track.duration);
+      duration.textContent = track.downloadStatus === 'queued' || track.downloadStatus === 'downloading'
+        ? 'Importing' : track.downloadStatus === 'failed' ? 'Unavailable' : formatDuration(track.duration);
       const main = document.createElement('button');
       main.type = 'button';
       main.className = 'library-track-main';
       main.setAttribute('aria-label', track.artist ? `${track.title} by ${track.artist}` : track.title);
       main.disabled = !!track.downloadStatus;
       main.append(cover, info, duration);
-      if (!track.downloadStatus) main.addEventListener('click', () => void selectTrack(index, libraryPlaylistId));
+      if (!track.downloadStatus) main.addEventListener('click', () => void selectTrack(index, playlistId));
       const action = document.createElement('button');
       action.type = 'button';
       action.className = 'library-track-action';
       if (track.downloadStatus === 'queued' || track.downloadStatus === 'downloading') {
         action.classList.add('is-busy'); action.disabled = true;
-        action.setAttribute('aria-label', track.downloadStatus === 'queued' ? 'Download queued' : 'Downloading');
+        action.setAttribute('aria-label', 'Importing');
         const spinner = document.createElement('span'); spinner.className = 'library-download-spinner'; action.append(spinner);
       } else if (track.downloadStatus === 'failed') {
         action.classList.add('is-retry'); action.setAttribute('aria-label', 'Retry download');
         action.innerHTML = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M13 6a5.5 5.5 0 1 0 1 3M13 2v4h-4" /></svg>';
-        action.addEventListener('click', () => { if (track.spotifyTrack) enqueueSpotifyDownload(track.spotifyTrack, track.downloadProvider ?? 'youtube-music', track); });
+        action.addEventListener('click', () => { if (track.importTrack) enqueueLinkDownload(track.importTrack, track.downloadProvider ?? 'youtube-music', track); });
       } else {
         action.classList.add('is-play'); action.setAttribute('aria-label', 'Play track');
         action.innerHTML = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 2.5v11l9-5.5z" /></svg>';
-        action.addEventListener('click', () => void selectTrack(index, libraryPlaylistId));
+        action.addEventListener('click', () => void selectTrack(index, playlistId));
       }
       card.append(main, action);
+      if (!track.downloadStatus && (track.file || track.path)) {
+        const remove = document.createElement('button');
+        remove.type = 'button';
+        remove.className = 'library-track-action library-track-delete';
+        remove.textContent = '×';
+        remove.title = track.path ? 'Delete downloaded song' : 'Remove from Library';
+        remove.setAttribute('aria-label', `${track.path ? 'Delete' : 'Remove'} ${track.title}`);
+        remove.addEventListener('click', () => requestTrackDeletion(track));
+        card.append(remove);
+      }
       return card;
     };
     const filter = libraryFilter?.value.trim().toLowerCase() ?? '';
-    const visibleTracks = tracks.map((track, index) => ({ track, index }))
-      .filter(({ track }) => (!libraryPlaylist || libraryPlaylist.trackIds.includes(playlistTrackId(track)))
-        && (!filter || `${track.title} ${track.artist}`.toLowerCase().includes(filter)));
+    const visibleTracks = tracksForPlaylist(libraryPlaylist)
+      .filter(({ track }) => !filter || `${track.title} ${track.artist}`.toLowerCase().includes(filter));
     if (library) {
-      const content: HTMLElement[] = visibleTracks.map(({ track, index }) => makeTrackButton(track, index));
+      const content: HTMLElement[] = visibleTracks.map(({ track, index }) => makeTrackButton(track, index, libraryPlaylist?.id ?? null));
       if (!libraryPlaylist && streamingSearchQuery.length >= 2) {
         const section = document.createElement('section');
         section.className = 'streaming-search-section';
@@ -1177,7 +1408,17 @@ function initializeControls() {
           card.className = 'streaming-search-result';
           const cover = document.createElement('span');
           cover.className = 'streaming-search-cover';
-          if (result.artwork_url) cover.style.backgroundImage = `url("${result.artwork_url}")`;
+          cover.setAttribute('aria-hidden', 'true');
+          cover.textContent = '♪';
+          if (result.artwork_url) {
+            const image = document.createElement('img');
+            image.alt = '';
+            image.loading = 'lazy';
+            image.referrerPolicy = 'no-referrer';
+            image.addEventListener('error', () => image.remove(), { once: true });
+            image.src = result.artwork_url;
+            cover.append(image);
+          }
           const info = document.createElement('span');
           info.className = 'streaming-search-info';
           const title = document.createElement('strong');
@@ -1194,14 +1435,21 @@ function initializeControls() {
           add.className = 'streaming-search-add';
           add.textContent = '+';
           add.setAttribute('aria-label', `Add ${result.title} from ${serviceName} to the library`);
-          add.addEventListener('click', () => enqueueSpotifyDownload({
-            title: result.title,
-            artists: result.artists,
-            spotify_url: result.spotify_url ?? '',
-            source_url: result.source_url || undefined,
-            artwork_url: result.artwork_url,
-            duration: result.duration,
-          }, result.provider === 'spotify' ? defaultAudioSource : result.provider));
+          add.addEventListener('click', () => {
+            const provider = result.provider === 'spotify' ? defaultAudioSource : result.provider;
+            const fallback = result.sources.filter(({ provider: source, fallback_eligible }) =>
+              fallback_eligible && source !== 'spotify' && (provider === 'auto' ||
+                source === (provider === 'youtube-music' ? 'youtube' : provider))).map(source => source.url);
+            return enqueueLinkDownload({
+              title: result.title,
+              artists: result.artists,
+              spotify_url: result.spotify_url ?? '',
+              source_url: result.provider === 'spotify' ? undefined : result.source_url,
+              source_urls: result.provider === 'spotify' ? fallback : undefined,
+              artwork_url: result.artwork_url,
+              duration: result.duration,
+            }, provider);
+          });
           card.append(cover, info, add);
           section.append(card);
         });
@@ -1209,7 +1457,9 @@ function initializeControls() {
       }
       library.replaceChildren(...content);
     }
-    if (queueList) queueList.replaceChildren(...tracks.map(makeTrackButton));
+    const playbackPlaylist = playlists.find((playlist) => playlist.id === activePlaybackPlaylistId);
+    if (queueList) queueList.replaceChildren(...tracksForPlaylist(playbackPlaylist)
+      .map(({ track, index }) => makeTrackButton(track, index, playbackPlaylist?.id ?? null)));
     renderPlaylists();
   };
 
@@ -1247,6 +1497,7 @@ function initializeControls() {
     if (!collection || !playlistTracks) return;
     if (!playlists.some((playlist) => playlist.id === selectedPlaylistId)) selectedPlaylistId = playlists[0]?.id ?? '';
     const selected = playlists.find((playlist) => playlist.id === selectedPlaylistId);
+    renderImportSummary(selected);
     collection.replaceChildren();
     if (!playlists.length) {
       const empty = document.createElement('p');
@@ -1290,18 +1541,19 @@ function initializeControls() {
     });
     if (selectedName) selectedName.textContent = selected?.name ?? 'Select a playlist';
     if (trackCount) trackCount.textContent = selected ? `${selected.trackIds.length} ${selected.trackIds.length === 1 ? 'track' : 'tracks'}` : 'Choose a playlist or create one.';
-    if (deleteButton) deleteButton.disabled = !selected;
+    if (deleteButton) deleteButton.disabled = !selected || activePlaylistImport?.playlistId === selected.id;
     if (trackPicker) {
       const previousValue = trackPicker.value;
       trackPicker.replaceChildren(new Option('Choose a track from your library', ''));
-      tracks.forEach((track) => {
+      const libraryTracks = tracksForPlaylist();
+      libraryTracks.forEach(({ track }) => {
         const id = playlistTrackId(track);
         const option = new Option(`${track.title}${track.artist ? ` - ${track.artist}` : ''}`, id);
         option.disabled = !!track.downloadStatus || !!selected?.trackIds.includes(id);
         trackPicker.add(option);
       });
       trackPicker.value = [...trackPicker.options].some((option) => option.value === previousValue && !option.disabled) ? previousValue : '';
-      trackPicker.disabled = !selected || tracks.length === 0;
+      trackPicker.disabled = !selected || libraryTracks.length === 0;
       if (addTrackButton) addTrackButton.disabled = !selected || !trackPicker.value;
     }
     playlistTracks.replaceChildren();
@@ -1331,18 +1583,42 @@ function initializeControls() {
         const label = document.createElement('span');
         label.textContent = track.artist ? `${track.title} - ${track.artist}` : track.title;
         const duration = document.createElement('span');
-        duration.textContent = track.duration ? formatDuration(track.duration) : '';
+        duration.textContent = track.downloadStatus === 'queued' || track.downloadStatus === 'downloading' ? 'Importing'
+          : track.downloadStatus === 'failed' ? 'Unavailable'
+          : formatDuration(track.duration);
         play.append(label, duration);
         play.addEventListener('click', () => void selectTrack(trackIndex, selected.id));
+        if (!track.downloadStatus && (track.file || track.path)) {
+          row.addEventListener('contextmenu', (event) => {
+            event.preventDefault();
+            requestTrackDeletion(track);
+          });
+        }
         row.append(play);
+        if (track.downloadStatus === 'failed' && track.importTrack) {
+          row.classList.add('has-retry');
+          const retry = document.createElement('button');
+          retry.type = 'button';
+          retry.className = 'glass-btn';
+          retry.textContent = 'Retry';
+          retry.title = 'Retry download';
+          retry.addEventListener('click', () => {
+            if (track.importTrack) void enqueueLinkDownload(track.importTrack, track.downloadProvider ?? defaultAudioSource, track);
+          });
+          row.append(retry);
+        }
       }
       const remove = document.createElement('button');
       remove.type = 'button';
       remove.className = 'playlist-track-remove';
       remove.textContent = '−';
       remove.setAttribute('aria-label', `Remove track ${playlistIndex + 1} from ${selected.name}`);
+      remove.disabled = activePlaylistImport?.playlistId === selected.id && activePlaylistImport.pendingIds.has(id);
       remove.addEventListener('click', () => {
         selected.trackIds.splice(playlistIndex, 1);
+        if (selected.spotifyImport && !selected.trackIds.includes(id)) {
+          selected.spotifyImport.tracks = selected.spotifyImport.tracks.filter((source) => recordingKey(source) !== id);
+        }
         savePlaylists();
         renderPlaylists();
         renderLibrary();
@@ -1369,6 +1645,7 @@ function initializeControls() {
     renderPlaylists();
   });
   document.getElementById('delete-playlist')?.addEventListener('click', () => {
+    if (activePlaylistImport?.playlistId === selectedPlaylistId) return;
     const index = playlists.findIndex((playlist) => playlist.id === selectedPlaylistId);
     if (index < 0) return;
     const deletedPlaylistId = playlists[index].id;
@@ -1397,11 +1674,56 @@ function initializeControls() {
     activePlaybackPlaylistId = null;
     renderLibrary();
   });
-  renderPlaylists();
+
+  const isAlbumArtwork = (value: string): boolean => {
+    try {
+      const url = new URL(value);
+      return url.protocol === 'https:' && !url.username && !url.password && !url.port &&
+        (url.hostname === 'i.scdn.co' || url.hostname === 'i1.sndcdn.com' || /^is[1-5]-ssl\.mzstatic\.com$/.test(url.hostname));
+    } catch {
+      return false;
+    }
+  };
+  const savedAlbumArtwork = (path: string): string | undefined => {
+    const url = readSetting(`glass-player-download-artwork:${path}`, '');
+    return isAlbumArtwork(url) ? url : undefined;
+  };
+  const trackCover = (track: LibraryTrack) =>
+    track.artworkDataUrl ?? track.cachedArtworkUrl ??
+    (track.downloadStatus && track.artworkUrl && isAlbumArtwork(track.artworkUrl) ? track.artworkUrl : undefined);
+  const artworkCache = new Map<string, Promise<string | undefined>>();
+  const readCachedArtwork = async (url: string): Promise<string | undefined> => {
+    const result = await invoke<ArrayBuffer | number[]>('cache_track_artwork', { url });
+    const bytes = result instanceof ArrayBuffer ? new Uint8Array(result) : Uint8Array.from(result);
+    const type = bytes[0] === 0x89 ? 'image/png' : bytes[0] === 0x52 ? 'image/webp' : 'image/jpeg';
+    const localUrl = URL.createObjectURL(new Blob([bytes], { type }));
+    const image = new Image();
+    image.src = localUrl;
+    try {
+      await image.decode();
+      return localUrl;
+    } catch {
+      URL.revokeObjectURL(localUrl);
+      return undefined;
+    }
+  };
+  const artworkWaiters: (() => void)[] = [];
+  let artworkWorkers = 0;
+  const withArtworkSlot = async <T>(task: () => Promise<T>) => {
+    if (artworkWorkers < 2) artworkWorkers += 1;
+    else await new Promise<void>((ready) => artworkWaiters.push(ready));
+    try {
+      return await task();
+    } finally {
+      const next = artworkWaiters.shift();
+      if (next) next();
+      else artworkWorkers -= 1;
+    }
+  };
 
   const ensureTrackArtwork = (track: LibraryTrack): Promise<string | undefined> => {
-    if (track.artworkDataUrl) return Promise.resolve(track.artworkDataUrl);
-    if (track.artworkUrl) return Promise.resolve(track.artworkUrl);
+    if (track.artworkDataUrl || track.cachedArtworkUrl) return Promise.resolve(trackCover(track));
+    if ((track.artworkRetryAfter ?? 0) > Date.now()) return Promise.resolve(undefined);
     if (!track.artworkPromise) {
       track.artworkPromise = (async () => {
         const embedded = track.file ? await findEmbeddedCover(track.file) : undefined;
@@ -1409,32 +1731,51 @@ function initializeControls() {
           track.artworkDataUrl = embedded;
           return embedded;
         }
-        const fallback = await lookupItunesArtwork(track.artist, track.title);
-        if (fallback) track.artworkUrl = fallback;
-        return fallback;
-      })();
+        const tryArtwork = async (url?: string) => {
+          if (!url || !isAlbumArtwork(url)) return false;
+          let cached = artworkCache.get(url);
+          if (!cached) {
+            cached = withArtworkSlot(async () => {
+              const local = await readCachedArtwork(url).catch(() => undefined);
+              if (local) return local;
+              const image = new Image();
+              image.src = url;
+              return image.decode().then(() => url, () => undefined);
+            }).then((cover) => {
+              if (!cover) artworkCache.delete(url);
+              return cover;
+            });
+            artworkCache.set(url, cached);
+          }
+          track.cachedArtworkUrl = await cached;
+          if (!track.cachedArtworkUrl) return false;
+          if (track.path) storeSetting(`glass-player-download-artwork:${track.path}`, url);
+          return true;
+        };
+        if (track.artworkUrl && isAlbumArtwork(track.artworkUrl)) {
+          await tryArtwork(track.artworkUrl);
+        } else {
+          await tryArtwork(await withArtworkSlot(() => lookupItunesArtwork(track.artist, track.title)));
+        }
+        return trackCover(track);
+      })().finally(() => {
+        track.artworkPromise = undefined;
+        track.artworkRetryAfter = trackCover(track) ? undefined : Date.now() + 30_000;
+      });
     }
     return track.artworkPromise!;
   };
 
-  const normalizeTrackText = (value: string) => value.toLowerCase().replace(/[^a-z0-9]/g, '');
-
   const addDownloadedTrack = (downloaded: DownloadedTrack, spotifyArtworkUrl?: string) => {
-    const downloadedTitle = normalizeTrackText(downloaded.title);
-    const downloadedArtist = normalizeTrackText(downloaded.artist);
-    const existing = tracks.findIndex((track) => track.path === downloaded.path || (
-      downloadedTitle.length > 0
-      && downloadedArtist.length > 0
-      && normalizeTrackText(track.title) === downloadedTitle
-      && normalizeTrackText(track.artist) === downloadedArtist
-    ));
+    const existing = tracks.findIndex((track) => !track.playlistRecordingId && track.path === downloaded.path);
     const track: LibraryTrack = {
       name: downloaded.path.split(/[\\/]/).pop() ?? downloaded.title,
       title: downloaded.title,
       artist: downloaded.artist,
       path: downloaded.path,
       artworkDataUrl: downloaded.artwork_data_url,
-      artworkUrl: downloaded.artwork_url ?? spotifyArtworkUrl,
+      artworkUrl: downloaded.artwork_url ?? savedAlbumArtwork(downloaded.path) ?? spotifyArtworkUrl,
+      downloadIdentity: readSetting(`glass-player-download:${downloaded.path}`, '') || undefined,
       duration: downloaded.duration,
     };
     if (existing >= 0) {
@@ -1446,89 +1787,328 @@ function initializeControls() {
   };
 
   type DownloadTask = {
+    id: string;
     track: LibraryTrack;
-    source: SpotifyTrack;
+    source: ImportTrack;
     provider: string;
+    format: string;
+    importId?: string;
+    cancelRequested?: boolean;
+    registered?: boolean;
+    yieldedQueueSlot?: boolean;
     finish: (success: boolean) => void;
   };
   const downloadQueue: DownloadTask[] = [];
   const pendingDownloads = new Map<LibraryTrack, Promise<boolean>>();
-  let downloadWorkerRunning = false;
-  const enqueueSpotifyDownload = async (source: SpotifyTrack, provider: string, existingTrack?: LibraryTrack, keepSettingsOpen = false) => {
+  const activeDownloads = new Set<DownloadTask>();
+  const downloadLimit = 2;
+  let renderDownloadFrame = 0;
+  let downloadSequence = 0;
+  let clearingDownloads = false;
+  const deleteTrackDialog = document.querySelector<HTMLDialogElement>('#delete-track-dialog');
+  const deleteTrackTitle = document.getElementById('delete-track-title');
+  const deleteTrackMessage = document.getElementById('delete-track-message');
+  const deleteTrackError = document.getElementById('delete-track-error');
+  const deleteTrackCancel = document.querySelector<HTMLButtonElement>('#delete-track-cancel');
+  const deleteTrackConfirm = document.querySelector<HTMLButtonElement>('#delete-track-confirm');
+  let trackToDelete: LibraryTrack | undefined;
+  const requestTrackDeletion = (track: LibraryTrack) => {
+    if (!deleteTrackDialog || deleteTrackDialog.open || clearingDownloads || !tracks.includes(track) ||
+        track.downloadStatus || (!track.path && !track.file)) return;
+    trackToDelete = track;
+    if (deleteTrackTitle) deleteTrackTitle.textContent = `${track.path ? 'Delete' : 'Remove'} “${track.title}”?`;
+    if (deleteTrackMessage) deleteTrackMessage.textContent = track.path
+      ? 'This deletes the downloaded file and removes the song from the Library and its playlists.'
+      : 'This removes the song from the Library and its playlists. Your original audio file stays on disk.';
+    if (deleteTrackError) deleteTrackError.textContent = '';
+    if (deleteTrackConfirm) deleteTrackConfirm.textContent = track.path ? 'Delete song' : 'Remove song';
+    deleteTrackDialog.showModal();
+  };
+  deleteTrackCancel?.addEventListener('click', () => deleteTrackDialog?.close());
+  deleteTrackDialog?.addEventListener('close', () => { trackToDelete = undefined; });
+  deleteTrackDialog?.addEventListener('cancel', (event) => {
+    if (deleteTrackConfirm?.disabled) event.preventDefault();
+  });
+  deleteTrackConfirm?.addEventListener('click', async () => {
+    const track = trackToDelete;
+    if (!track || !tracks.includes(track) || clearingDownloads) return;
+    clearingDownloads = true;
+    deleteTrackConfirm.disabled = true;
+    if (deleteTrackCancel) deleteTrackCancel.disabled = true;
+    const activeTrack = tracks[currentTrack];
+    const removedTracks = new Set(tracks.filter((candidate) => candidate === track || (track.path && candidate.path === track.path)));
+    const removingActive = !!activeTrack && removedTracks.has(activeTrack);
+    const previousSrc = removingActive ? audio?.src : undefined;
+    const previousTime = audio?.currentTime ?? 0;
+    const wasPlaying = !!audio && !audio.paused;
+    if (removingActive && audio) {
+      audio.pause();
+      audio.removeAttribute('src');
+      audio.load();
+      visualizerMonitor?.removeAttribute('src');
+      visualizerMonitor?.load();
+    }
+    try {
+      if (track.path) await invoke('delete_downloaded_track', { path: track.path });
+      tracks = tracks.filter((candidate) => !removedTracks.has(candidate));
+      const remainingIds = new Set(tracks.map(playlistTrackId));
+      const removedIds = new Set([...removedTracks].map(playlistTrackId).filter((id) => !remainingIds.has(id)));
+      for (const playlist of playlists) {
+        playlist.trackIds = playlist.trackIds.filter((id) => !removedIds.has(id));
+      }
+      if (track.path) {
+        removeSetting(`glass-player-download:${track.path}`);
+        removeSetting(`glass-player-download-artwork:${track.path}`);
+      }
+      currentTrack = activeTrack ? tracks.indexOf(activeTrack) : -1;
+      if (removingActive) {
+        if (previousSrc?.startsWith('blob:')) URL.revokeObjectURL(previousSrc);
+        if (audio) delete audio.dataset.cover;
+        if (title) title.textContent = 'Nothing playing';
+        if (artist) artist.textContent = 'LOCAL AUDIO';
+        if (artwork) {
+          artwork.textContent = 'Artwork appears here';
+          artwork.style.removeProperty('background-image');
+          artwork.classList.remove('has-artwork');
+        }
+        if (seek) seek.value = '0';
+        updateSeekVisual(0);
+        resetLyricLookup();
+        setIdleBackground();
+        refreshDiscordPresence(false);
+      }
+      savePlaylists();
+      deleteTrackDialog?.close();
+      renderLibrary();
+    } catch (error) {
+      if (removingActive && audio && previousSrc) {
+        audio.addEventListener('loadedmetadata', () => {
+          if (audio.src === previousSrc) audio.currentTime = previousTime;
+        }, { once: true });
+        audio.src = previousSrc;
+        if (wasPlaying) void audio.play().catch(console.error);
+      }
+      if (deleteTrackError) deleteTrackError.textContent = String(error);
+    } finally {
+      clearingDownloads = false;
+      deleteTrackConfirm.disabled = false;
+      if (deleteTrackCancel) deleteTrackCancel.disabled = false;
+    }
+  });
+  let activePlaylistImport: {
+    id: string;
+    playlistId: string;
+    canceled: boolean;
+    cancellation: Promise<void>;
+    resolveCancellation: () => void;
+    pendingIds: Set<string>;
+    initialIds: Set<string>;
+  } | undefined;
+
+  const scheduleDownloadRender = () => {
+    if (renderDownloadFrame) return;
+    renderDownloadFrame = requestAnimationFrame(() => {
+      renderDownloadFrame = 0;
+      renderLibrary();
+    });
+  };
+
+  const downloadIdentity = (source: ImportTrack): string | undefined => {
+    const key = recordingKey(source);
+    if (key) return key;
+    const url = source.source_url;
+    return url ? `media:${url}` : undefined;
+  };
+
+  const savedLibraryRecording = (id: string) => tracks.find((track) =>
+    !track.playlistRecordingId && !track.downloadStatus && !!track.path && track.downloadIdentity === id);
+
+  const removeTemporaryDownload = (track: LibraryTrack) => {
+    if (track.path || track.file || pendingDownloads.has(track)) return;
+    const active = tracks[currentTrack];
+    tracks = tracks.filter((candidate) => candidate !== track);
+    currentTrack = active ? tracks.indexOf(active) : -1;
+  };
+
+  const enqueueLinkDownload = async (source: ImportTrack, provider: string, existingTrack?: LibraryTrack,
+      keepSettingsOpen = false, playlistRecordingId = existingTrack?.playlistRecordingId, importId?: string) => {
     await restoreDownloadedTracks;
-    const sourceKey = normalizeTrackText(`${source.artists}${source.title}`);
-    const existing = existingTrack ?? tracks.find((item) => (source.spotify_url && item.spotifyTrack?.spotify_url === source.spotify_url) || (!item.file && sourceKey.length > 0 && normalizeTrackText(`${item.artist}${item.title}`) === sourceKey));
+    if (clearingDownloads) return false;
+    if (importId && activePlaylistImport?.id === importId && activePlaylistImport.canceled) return false;
+    const identity = downloadIdentity(source);
+    const key = recordingKey(source);
+    if (key && !playlistRecordingId) {
+      const playlistTrack = tracks.find((track) => track.playlistRecordingId === key);
+      const pending = playlistTrack && pendingDownloads.get(playlistTrack);
+      if (pending || (playlistTrack?.path && !playlistTrack.downloadStatus)) {
+        if (!keepSettingsOpen) closeSettings();
+        return pending ?? true;
+      }
+    } else if (playlistRecordingId) {
+      const standalone = tracks.find((track) => !track.playlistRecordingId &&
+        track.downloadIdentity === playlistRecordingId);
+      const pending = standalone && pendingDownloads.get(standalone);
+      if (pending) {
+        const batch = importId && activePlaylistImport?.id === importId ? activePlaylistImport : undefined;
+        if (batch) await Promise.race([pending, batch.cancellation]);
+        else await pending;
+        if (batch?.canceled || clearingDownloads) return false;
+      }
+    }
+    const existing = existingTrack ?? tracks.find((item) => playlistRecordingId
+      ? item.playlistRecordingId === playlistRecordingId
+      : !item.playlistRecordingId && !!identity && item.downloadIdentity === identity);
     if (existing) {
       const pending = pendingDownloads.get(existing);
       if (pending) return pending;
       if (!existing.downloadStatus && existing.path) return true;
     }
-    const track: LibraryTrack = existing ?? { name: source.title, title: source.title, artist: source.artists, artworkUrl: source.artwork_url, duration: source.duration, spotifyTrack: source, downloadProvider: provider, downloadStatus: 'queued' };
-    track.spotifyTrack = source;
+    const track: LibraryTrack = existing ?? { name: source.title, title: source.title, artist: source.artists,
+      artworkUrl: source.artwork_url, duration: source.duration, playlistRecordingId, downloadIdentity: identity };
+    track.importTrack = source;
     track.downloadProvider = provider;
+    const savedRecording = playlistRecordingId ? savedLibraryRecording(playlistRecordingId) : undefined;
+    if (savedRecording) {
+      Object.assign(track, {
+        path: savedRecording.path,
+        duration: savedRecording.duration,
+        artworkDataUrl: savedRecording.artworkDataUrl,
+        artworkUrl: savedRecording.artworkUrl ?? source.artwork_url,
+        downloadStatus: undefined,
+        downloadError: undefined,
+      });
+      if (!existing) tracks.push(track);
+      scheduleDownloadRender();
+      return true;
+    }
     track.downloadStatus = 'queued';
+    track.downloadError = undefined;
     if (!existing) tracks.push(track);
     const completion = new Promise<boolean>((finish) => {
-      downloadQueue.push({ track, source, provider, finish });
+      downloadQueue.push({ id: `${Date.now()}-${++downloadSequence}`, track, source, provider, format: audioFormat, importId, finish });
     });
     pendingDownloads.set(track, completion);
-    renderLibrary();
+    scheduleDownloadRender();
     if (!keepSettingsOpen) closeSettings();
-    void runDownloadQueue();
+    runDownloadQueue();
     return completion;
   };
-  const runDownloadQueue = async () => {
-    if (downloadWorkerRunning) return;
-    downloadWorkerRunning = true;
-    try {
-      while (downloadQueue.length) {
-        const task = downloadQueue.shift()!;
-        task.track.downloadStatus = 'downloading';
-        renderLibrary();
-        try {
-          const previousPlaylistTrackId = playlistTrackId(task.track);
-          const downloaded = await invoke<DownloadedTrack>('download_spotify_track', {
-            query: `${task.source.artists} - ${task.source.title}`.trim().replace(/^ - /, ''),
-            provider: task.provider,
-            spotifyUrl: task.source.spotify_url,
-            sourceUrl: task.source.source_url ?? null,
-            audioFormat,
-          });
-          Object.assign(task.track, {
-            name: downloaded.path.split(/[\\/]/).pop() ?? downloaded.title,
-            title: downloaded.title || task.source.title,
-            artist: downloaded.artist || task.source.artists,
-            path: downloaded.path,
-            duration: downloaded.duration,
-            artworkDataUrl: downloaded.artwork_data_url,
-            artworkUrl: downloaded.artwork_url ?? task.source.artwork_url,
-            downloadStatus: undefined,
-          });
-          const nextPlaylistTrackId = playlistTrackId(task.track);
-          if (previousPlaylistTrackId !== nextPlaylistTrackId) {
-            for (const playlist of playlists) {
-              playlist.trackIds = playlist.trackIds.map((id) => id === previousPlaylistTrackId ? nextPlaylistTrackId : id);
-            }
-            savePlaylists();
-          }
-          void ensureTrackArtwork(task.track).then(() => renderLibrary());
-        } catch (error) {
-          console.error(`Could not download ${task.source.title}:`, error);
-          task.track.downloadStatus = 'failed';
-        } finally {
-          pendingDownloads.delete(task.track);
-          task.finish(task.track.downloadStatus !== 'failed');
-        }
-        renderLibrary();
+
+  const cancelRegisteredDownload = (task: DownloadTask) => {
+    if (task.registered) void invoke('cancel_download', { jobId: task.id }).catch(console.error);
+  };
+
+  const runDownloadTask = async (task: DownloadTask) => {
+    const progress = new Channel<{ kind: 'stage' | 'retry_wait'; message: string }>();
+    progress.onmessage = ({ kind, message }) => {
+      console.debug(`[Import] ${task.source.title} — ${message}`);
+      if (!activeDownloads.has(task)) return;
+      task.registered = true;
+      if (task.cancelRequested) {
+        cancelRegisteredDownload(task);
+        return;
       }
+      if (kind === 'retry_wait' && !task.yieldedQueueSlot) {
+        task.yieldedQueueSlot = true;
+        runDownloadQueue();
+      }
+    };
+    try {
+      const previousPlaylistTrackId = playlistTrackId(task.track);
+      const downloaded = await invoke<DownloadedTrack>('download_spotify_track', {
+        query: `${task.source.artists} - ${task.source.title}`.trim().replace(/^ - /, ''),
+        provider: task.provider,
+        spotifyUrl: task.source.spotify_url,
+        sourceUrl: task.source.source_url ?? null,
+        sourceUrls: task.source.source_urls ?? [],
+        linkedRecordingId: task.source.linked_recording_id ?? null,
+        audioFormat: task.format,
+        title: task.source.title,
+        artist: task.source.artists,
+        duration: task.source.duration ?? null,
+        playlistOnly: !!task.track.playlistRecordingId,
+        jobId: task.id,
+        progress,
+      });
+      Object.assign(task.track, {
+        name: downloaded.path.split(/[\\/]/).pop() ?? downloaded.title,
+        title: task.source.linked_recording_id ? downloaded.title || task.source.title : task.source.title || downloaded.title,
+        artist: task.source.linked_recording_id ? downloaded.artist || task.source.artists : task.source.artists || downloaded.artist,
+        path: downloaded.path,
+        duration: downloaded.duration,
+        artworkDataUrl: downloaded.artwork_data_url,
+        artworkUrl: downloaded.artwork_url ?? task.source.artwork_url,
+        downloadStatus: undefined,
+      });
+      if (task.track.downloadIdentity) storeSetting(`glass-player-download:${downloaded.path}`, task.track.downloadIdentity);
+      if (task.track.artworkUrl) storeSetting(`glass-player-download-artwork:${downloaded.path}`, task.track.artworkUrl);
+      const nextPlaylistTrackId = playlistTrackId(task.track);
+      if (previousPlaylistTrackId !== nextPlaylistTrackId) {
+        for (const playlist of playlists) {
+          playlist.trackIds = playlist.trackIds.map((id) => id === previousPlaylistTrackId ? nextPlaylistTrackId : id);
+        }
+        savePlaylists();
+      }
+      void ensureTrackArtwork(task.track).then(scheduleDownloadRender);
+    } catch (error) {
+      if (!task.cancelRequested) console.error(`Could not download ${task.source.title}:`, error);
+      task.track.downloadStatus = 'failed';
+      task.track.downloadError = error instanceof Error ? error.message : String(error);
     } finally {
-      downloadWorkerRunning = false;
-      if (downloadQueue.length) void runDownloadQueue();
+      activeDownloads.delete(task);
+      pendingDownloads.delete(task.track);
+      if (task.track.downloadStatus === 'failed' && !task.track.playlistRecordingId) removeTemporaryDownload(task.track);
+      task.finish(task.track.downloadStatus !== 'failed');
+      scheduleDownloadRender();
+      runDownloadQueue();
     }
   };
+
+  const runDownloadQueue = () => {
+    // Retrying jobs stay registered for cancellation. Rust queues each retry
+    // behind the same global worker semaphore as the newly dispatched songs.
+    let reservedSlots = [...activeDownloads].filter((task) => !task.yieldedQueueSlot).length;
+    while (reservedSlots < downloadLimit && downloadQueue.length) {
+      const task = downloadQueue.shift()!;
+      task.track.downloadStatus = 'downloading';
+      activeDownloads.add(task);
+      reservedSlots += 1;
+      void runDownloadTask(task);
+    }
+  };
+
+  const cancelPlaylistImport = () => {
+    const batch = activePlaylistImport;
+    if (!batch || batch.canceled) return;
+    batch.canceled = true;
+    batch.resolveCancellation();
+    if (cancelPlaylistImportButton) cancelPlaylistImportButton.disabled = true;
+    if (searchStatus) searchStatus.textContent = 'Canceling remaining downloads…';
+    for (let index = downloadQueue.length - 1; index >= 0; index -= 1) {
+      const task = downloadQueue[index];
+      if (task.importId !== batch.id) continue;
+      downloadQueue.splice(index, 1);
+      task.track.downloadStatus = 'failed';
+      task.track.downloadError = 'Download canceled.';
+      pendingDownloads.delete(task.track);
+      task.finish(false);
+    }
+    for (const task of activeDownloads) {
+      if (task.importId !== batch.id) continue;
+      task.cancelRequested = true;
+      cancelRegisteredDownload(task);
+    }
+    scheduleDownloadRender();
+  };
+  cancelPlaylistImportButton?.addEventListener('click', cancelPlaylistImport);
   clearDownloadsButton?.addEventListener('click', () => {
     if (!clearDownloadsButton || clearDownloadsButton.disabled) return;
+    if (pendingDownloads.size) {
+      if (storageStatus) storageStatus.textContent = 'Wait for the current downloads before clearing saved audio.';
+      return;
+    }
     void (async () => {
+      clearingDownloads = true;
       clearDownloadsButton.disabled = true;
       clearDownloadsButton.textContent = 'Clearing...';
       if (storageStatus) storageStatus.textContent = 'Removing saved audio files...';
@@ -1542,7 +2122,12 @@ function initializeControls() {
       }
       try {
         const removed = await invoke<number>('clear_downloaded_tracks');
+        for (const track of tracks) if (track.path) {
+          removeSetting(`glass-player-download:${track.path}`);
+          removeSetting(`glass-player-download-artwork:${track.path}`);
+        }
         tracks = tracks.filter((track) => !track.path);
+        restoreMissingPlaylistTracks();
         if (activeTrack && !activeTrack.path) currentTrack = tracks.indexOf(activeTrack);
         if (activeTrack?.path) {
           if (title) title.textContent = 'Nothing playing';
@@ -1558,32 +2143,193 @@ function initializeControls() {
       } catch (error) {
         if (storageStatus) storageStatus.textContent = `Could not clear downloads: ${String(error)}`;
       } finally {
+        clearingDownloads = false;
         clearDownloadsButton.disabled = false;
         clearDownloadsButton.textContent = 'Clear downloaded songs';
       }
     })();
   });
 
-  downloadAllButton?.addEventListener('click', async () => {
-    if (downloadAllButton.disabled || clearDownloadsButton?.disabled || loadedSpotifyTracks.length < 2) return;
-    const playlist = [...loadedSpotifyTracks];
-    const provider = defaultAudioSource;
-    downloadAllButton.disabled = true;
+  const summaryText = (summary: ImportSummary) =>
+    `${summary.imported} of ${summary.total} ${summary.total === 1 ? 'song' : 'songs'} imported successfully${summary.unavailable.length ? ` — ${summary.unavailable.length} unavailable` : ''}`;
+  const importSummary = document.getElementById('playlist-import-summary');
+  const importSummaryText = document.getElementById('playlist-import-summary-text');
+  const failedImports = document.querySelector<HTMLDetailsElement>('#playlist-failed-imports');
+  const failedImportsLabel = document.getElementById('playlist-failed-imports-label');
+  const importUnavailable = document.getElementById('playlist-import-unavailable');
+  const retryUnavailable = document.querySelector<HTMLButtonElement>('#retry-unavailable-tracks');
+  const dismissFailures = document.querySelector<HTMLButtonElement>('#dismiss-failed-imports');
+  const cancelPlaylistSummary = document.querySelector<HTMLButtonElement>('#cancel-playlist-summary');
+  let summaryPlaylistId: string | undefined;
+  cancelPlaylistSummary?.addEventListener('click', cancelPlaylistImport);
+  const renderImportSummary = (playlist?: Playlist) => {
+    if (!importSummary || !importSummaryText || !failedImports || !failedImportsLabel || !importUnavailable ||
+        !retryUnavailable || !dismissFailures || !cancelPlaylistSummary) return;
+    const summary = playlist?.spotifyImport?.summary;
+    const unavailable = summary?.unavailable ?? [];
+    const batch = activePlaylistImport;
+    const importing = !!batch && batch.playlistId === playlist?.id;
+    const busy = !!batch || clearingDownloads;
+    importSummary.hidden = !summary && !importing;
+    importSummaryText.textContent = importing ? 'Importing' : summary ? summaryText(summary) : '';
+    cancelPlaylistSummary.hidden = !importing;
+    cancelPlaylistSummary.disabled = !!batch?.canceled;
+    if (summaryPlaylistId !== playlist?.id || !unavailable.length) failedImports.open = false;
+    summaryPlaylistId = playlist?.id;
+    failedImports.hidden = !unavailable.length;
+    failedImportsLabel.textContent = `Failed imports (${unavailable.length})`;
+    retryUnavailable.disabled = busy;
+    dismissFailures.disabled = busy;
+    importUnavailable.replaceChildren(...unavailable.map(({ source }) => {
+      const item = document.createElement('li');
+      const track = document.createElement('span');
+      track.className = 'failed-import-track';
+      const title = document.createElement('strong');
+      title.textContent = source.title;
+      const artist = document.createElement('span');
+      artist.textContent = source.artists;
+      track.append(title, artist);
+      const id = recordingKey(source);
+      const status = document.createElement('span');
+      status.className = 'failed-import-status';
+      status.textContent = importing && id && batch.pendingIds.has(id) ? 'Importing' : 'Unavailable';
+      const retry = document.createElement('button');
+      retry.type = 'button';
+      retry.className = 'glass-btn';
+      retry.textContent = 'Retry';
+      retry.setAttribute('aria-label', `Retry ${source.title}`);
+      retry.disabled = busy;
+      retry.addEventListener('click', () => {
+        if (playlist && summary && id) void runPlaylistImport(playlist, new Map([[id, source]]), summary);
+      });
+      item.append(track, status, retry);
+      return item;
+    }));
+  };
+
+  const runPlaylistImport = async (playlist: Playlist, sources: Map<string, ImportTrack>, previous?: ImportSummary) => {
+    const saved = playlist.spotifyImport;
+    if (!saved || !sources.size || activePlaylistImport || clearingDownloads) return;
+    const ids = [...sources.keys()];
+    let resolveCancellation = () => {};
+    const cancellation = new Promise<void>((resolve) => { resolveCancellation = resolve; });
+    const batch = { id: `${Date.now()}-${++downloadSequence}`, playlistId: playlist.id, canceled: false, cancellation, resolveCancellation,
+      pendingIds: new Set(ids), initialIds: new Set(playlist.trackIds) };
+    activePlaylistImport = batch;
+    if (!previous) playlist.trackIds = [...new Set(ids.concat(playlist.trackIds))];
+    selectedPlaylistId = playlist.id;
+    if (downloadAllButton) downloadAllButton.disabled = true;
     if (spotifySearch) spotifySearch.disabled = true;
     if (clearDownloadsButton) clearDownloadsButton.disabled = true;
-    let imported = 0;
+    if (cancelPlaylistImportButton) {
+      cancelPlaylistImportButton.hidden = false;
+      cancelPlaylistImportButton.disabled = false;
+    }
+    savePlaylists();
+    restoreMissingPlaylistTracks(playlist.id);
+    renderLibrary();
+    let imported = previous?.imported ?? 0;
+    const total = previous?.total ?? sources.size;
+    const unavailable = new Map((previous?.unavailable ?? []).map((failure) => [recordingKey(failure.source), failure]));
+    const originalOrder = new Map(saved.tracks.map((source, index) => [recordingKey(source), index]));
+    const updateSummary = () => {
+      const remaining = [...unavailable.values()].sort((left, right) =>
+        (originalOrder.get(recordingKey(left.source)) ?? 0)
+        - (originalOrder.get(recordingKey(right.source)) ?? 0));
+      saved.summary = { total, imported, unavailable: remaining };
+    };
+    const reportProgress = () => {
+      if (searchStatus && !batch.canceled) searchStatus.textContent = `Importing — ${imported} of ${total} songs imported`;
+    };
+    reportProgress();
     try {
-      for (const [index, track] of playlist.entries()) {
-        if (searchStatus) searchStatus.textContent = `Importing track ${index + 1} of ${playlist.length}…`;
-        if (await enqueueSpotifyDownload(track, provider, undefined, true)) imported += 1;
-      }
-      const skipped = playlist.length - imported;
-      if (searchStatus) searchStatus.textContent = `Imported ${imported} of ${playlist.length} tracks. ${skipped} skipped.`;
+      await Promise.all([...sources].map(async ([id, source]) => {
+        const key = id;
+        let success = false;
+        let error: string | undefined;
+        try {
+          success = await enqueueLinkDownload(source, saved.provider, undefined, true, id, batch.id);
+        } catch (cause) {
+          error = String(cause);
+        }
+        const track = tracks.find((candidate) => candidate.playlistRecordingId === id);
+        if (success || track?.path || track?.file) {
+          imported += 1;
+          unavailable.delete(id);
+          if (!playlist.trackIds.includes(key)) {
+            const position = playlist.trackIds.findIndex((trackId) =>
+              (originalOrder.get(trackId) ?? Infinity) > (originalOrder.get(key) ?? Infinity));
+            playlist.trackIds.splice(position < 0 ? playlist.trackIds.length : position, 0, key);
+          }
+        } else {
+          const reason = error ?? track?.downloadError ?? (batch.canceled ? 'Download canceled.' : 'Download unavailable.');
+          console.error(`[Import] ${source.title} — ${reason}`);
+          unavailable.set(id, { source, reason: reason.slice(0, 2000) });
+          playlist.trackIds = playlist.trackIds.filter((trackId) => trackId !== key);
+          if (track) removeTemporaryDownload(track);
+        }
+        batch.pendingIds.delete(key);
+        updateSummary();
+        savePlaylists();
+        reportProgress();
+        scheduleDownloadRender();
+      }));
+      if (searchStatus && saved.summary) searchStatus.textContent = summaryText(saved.summary);
     } finally {
-      downloadAllButton.disabled = false;
+      activePlaylistImport = undefined;
+      savePlaylists();
+      if (cancelPlaylistImportButton) cancelPlaylistImportButton.hidden = true;
+      if (downloadAllButton) downloadAllButton.disabled = false;
       if (spotifySearch) spotifySearch.disabled = false;
       if (clearDownloadsButton) clearDownloadsButton.disabled = false;
+      scheduleDownloadRender();
     }
+  };
+
+  const sourcesByRecording = (sources: ImportTrack[]) => {
+    const byId = new Map<string, ImportTrack>();
+    for (const source of sources) {
+      const id = recordingKey(source);
+      if (id && !byId.has(id)) byId.set(id, source);
+    }
+    return byId;
+  };
+
+  downloadAllButton?.addEventListener('click', () => {
+    const result = loadedLinkImport;
+    if (activePlaylistImport || clearingDownloads || !result?.collection_id) return;
+    const sources = sourcesByRecording(result.tracks);
+    if (!sources.size) {
+      if (searchStatus) searchStatus.textContent = 'No songs in this collection could be imported.';
+      return;
+    }
+    const collectionId = result.collection_id;
+    let playlist = playlists.find((item) => item.spotifyImport?.id === collectionId);
+    if (!playlist) {
+      const id = /^(playlist|album):/.test(collectionId) ? `spotify:${collectionId}` : collectionId;
+      playlist = { id, name: result.collection_name?.trim() || 'Imported collection', trackIds: [] };
+      playlists.push(playlist);
+    }
+    const knownSources = sourcesByRecording(playlist.spotifyImport?.tracks ?? []);
+    for (const [id, source] of sources) knownSources.set(id, source);
+    playlist.spotifyImport = { id: collectionId, provider: defaultAudioSource, tracks: [...knownSources.values()] };
+    void runPlaylistImport(playlist, sources);
+  });
+
+  retryUnavailable?.addEventListener('click', () => {
+    const playlist = playlists.find((item) => item.id === selectedPlaylistId);
+    const summary = playlist?.spotifyImport?.summary;
+    if (!playlist || !summary) return;
+    void runPlaylistImport(playlist, sourcesByRecording(summary.unavailable.map(({ source }) => source)), summary);
+  });
+  dismissFailures?.addEventListener('click', () => {
+    if (activePlaylistImport || clearingDownloads) return;
+    const saved = playlists.find((item) => item.id === selectedPlaylistId)?.spotifyImport;
+    if (!saved?.summary?.unavailable.length) return;
+    if (searchStatus?.textContent === summaryText(saved.summary)) searchStatus.textContent = '';
+    delete saved.summary;
+    savePlaylists();
+    renderPlaylists();
   });
   importButton?.addEventListener('click', () => filePicker?.click());
   document.getElementById('toggle-library-search')?.addEventListener('click', () => {
@@ -1634,27 +2380,24 @@ function initializeControls() {
   playButton?.addEventListener('click', () => {
     if (!audio) return;
     if (audio.paused) {
-      if (currentTrack < 0 && tracks.length) void selectTrack(0);
+      if (currentTrack < 0) advancePlayback(1);
       else {
         void startArtworkVisualizer();
         void audio.play().catch((error: unknown) => console.error('Could not play audio:', error));
       }
     } else audio.pause();
   });
+  let shufflePlayback = false;
+  let repeatTrack = false;
   const advancePlayback = (direction: -1 | 1) => {
     const playlist = playlists.find((item) => item.id === activePlaybackPlaylistId);
-    if (playlist) {
-      const playableIndices = playlist.trackIds
-        .map((id) => tracks.findIndex((track) => playlistTrackId(track) === id))
-        .filter((index) => index >= 0 && !!(tracks[index].file || tracks[index].path) && !tracks[index].downloadStatus);
-      if (playableIndices.length) {
-        const position = playableIndices.indexOf(currentTrack);
-        const nextPosition = position < 0 ? 0 : (position + direction + playableIndices.length) % playableIndices.length;
-        void selectTrack(playableIndices[nextPosition], playlist.id);
-        return;
-      }
-    }
-    void selectTrack(currentTrack + direction);
+    const playable = tracksForPlaylist(playlist).filter(({ track }) => !track.downloadStatus && (track.file || track.path));
+    if (!playable.length) return;
+    const position = playable.findIndex(({ index }) => index === currentTrack);
+    const nextPosition = shufflePlayback && playable.length > 1 && position >= 0
+      ? (position + 1 + Math.floor(Math.random() * (playable.length - 1))) % playable.length
+      : position < 0 ? 0 : (position + direction + playable.length) % playable.length;
+    void selectTrack(playable[nextPosition].index, playlist?.id ?? null);
   };
   document.getElementById('previous-track')?.addEventListener('click', () => advancePlayback(-1));
   document.getElementById('next-track')?.addEventListener('click', () => advancePlayback(1));
@@ -1683,12 +2426,60 @@ function initializeControls() {
     if (seekAnimationFrame) cancelAnimationFrame(seekAnimationFrame);
     seekAnimationFrame = 0;
     seekFrameTime = 0;
+    updateLyrics(audio.currentTime);
     if (audio.duration && seek) updateSeekVisual((audio.currentTime / audio.duration) * 100);
   });
   audio?.addEventListener('volumechange', () => {
     if (volumeSlider) volumeSlider.value = String(audio.volume);
   });
-  audio?.addEventListener('ended', () => advancePlayback(1));
+  audio?.addEventListener('ended', () => {
+    if (repeatTrack && audio) {
+      audio.currentTime = 0;
+      void audio.play().catch(console.error);
+    } else advancePlayback(1);
+  });
+  setupIslandSettings(readSetting, storeSetting, audio, (includeArtwork, visualizer) => {
+    const track = tracks[currentTrack];
+    const time = audio?.currentTime ?? 0;
+    const lyricTime = time - lyricPreferences.offset;
+    let active = -1;
+    for (let index = lyricWords.length - 1; index >= 0; index -= 1) {
+      if (lyricWords[index].start <= lyricTime) {
+        active = lyricWords[index].line;
+        break;
+      }
+    }
+    const lines = Array.from({ length: 3 }, (_, index) => {
+      const line = lyricLineElements[active + index];
+      return line ? Array.from(line.children, (word) => word.textContent?.trim() ?? '').join(' ') : '';
+    });
+    return {
+      title: track?.title || track?.name || '',
+      artist: track?.artist || '',
+      artwork: includeArtwork ? audio?.dataset.cover ?? '' : undefined,
+      time, duration: Number.isFinite(audio?.duration) ? audio!.duration : 0,
+      playing: !!audio && !audio.paused,
+      lyrics: lines,
+      shuffle: shufflePlayback,
+      repeat: repeatTrack,
+      levels: visualizer ? Array.from(visualizerLevels) : undefined,
+    };
+  }, (command, value) => {
+    switch (command) {
+      case 'play': playButton?.click(); break;
+      case 'previous': advancePlayback(-1); break;
+      case 'next': advancePlayback(1); break;
+      case 'shuffle': shufflePlayback = !shufflePlayback; break;
+      case 'repeat': repeatTrack = !repeatTrack; break;
+      case 'resetIsland': shufflePlayback = repeatTrack = false; break;
+      case 'seek':
+        if (seek && audio?.duration && value !== undefined && Number.isFinite(value)) {
+          seek.value = String(Math.min(100, Math.max(0, value)));
+          seek.dispatchEvent(new Event('input'));
+        }
+        break;
+    }
+  }, audio);
   audio?.addEventListener('loadedmetadata', () => {
     const activeTrack = tracks[currentTrack];
     if (activeTrack && Number.isFinite(audio.duration) && audio.duration > 0) {
@@ -1717,10 +2508,10 @@ function initializeControls() {
   seek?.addEventListener('input', () => {
     const progress = Number(seek.value);
     if (audio) estimatedPlaybackTime = (progress / 100) * audio.duration;
-    if (audio) updateLyrics(audio.currentTime);
     updateSeekVisual(progress);
     if (audio?.duration) {
       audio.currentTime = (progress / 100) * audio.duration;
+      updateLyrics(audio.currentTime);
       if (visualizerMonitor?.readyState && visualizerMonitor.readyState >= HTMLMediaElement.HAVE_METADATA) {
         try { visualizerMonitor.currentTime = audio.currentTime; } catch { /* Wait for the monitor media to become seekable. */ }
       }
@@ -1728,17 +2519,68 @@ function initializeControls() {
   });
   audio?.addEventListener('seeked', () => refreshDiscordPresence(!!audio && !audio.paused));
 
-  const restoreDownloadedTracks = invoke<DownloadedTrack[]>('list_downloaded_tracks').then((savedTracks) => {
-    let changed = false;
-    for (const savedTrack of savedTracks) {
-      if (!tracks.some((track) => track.path === savedTrack.path)) {
-        const index = addDownloadedTrack(savedTrack);
-        void ensureTrackArtwork(tracks[index]).then(() => renderLibrary());
-        changed = true;
+  const restoreMissingPlaylistTracks = (queuedPlaylistId?: string) => {
+    const available = new Set(tracks.map(playlistTrackId));
+    for (const playlist of playlists) {
+      const saved = playlist.spotifyImport;
+      if (!saved || !Array.isArray(saved.tracks)) continue;
+      const membership = new Set(playlist.trackIds);
+      for (const source of saved.tracks) {
+        if (!source || typeof source.spotify_url !== 'string' || typeof source.title !== 'string' || typeof source.artists !== 'string') continue;
+        const id = recordingKey(source);
+        if (!id || !membership.has(id) || available.has(id)) continue;
+        available.add(id);
+        const savedRecording = savedLibraryRecording(id);
+        tracks.push({
+          name: source.title, title: source.title, artist: source.artists, artworkUrl: source.artwork_url,
+          path: savedRecording?.path, artworkDataUrl: savedRecording?.artworkDataUrl,
+          duration: savedRecording?.duration ?? source.duration, playlistRecordingId: id, importTrack: source, downloadProvider: saved.provider,
+          downloadStatus: savedRecording ? undefined : queuedPlaylistId === playlist.id ? 'queued' : 'failed',
+        });
       }
     }
-    if (changed) renderLibrary();
-  }).catch((error: unknown) => console.error('Could not restore downloaded tracks:', error));
+  };
+  renderPlaylists();
+  const restoreDownloadedTracks = Promise.allSettled([
+    invoke<DownloadedTrack[]>('list_downloaded_tracks', { playlistOnly: false }),
+    invoke<DownloadedTrack[]>('list_downloaded_tracks', { playlistOnly: true }),
+  ]).then(([libraryDownloads, playlistDownloads]) => {
+    if (libraryDownloads.status === 'fulfilled') {
+      for (const saved of libraryDownloads.value) {
+        const index = addDownloadedTrack(saved);
+        void ensureTrackArtwork(tracks[index]).then(scheduleDownloadRender);
+      }
+    } else console.error('Could not restore Library downloads:', libraryDownloads.reason);
+    if (playlistDownloads.status === 'fulfilled') {
+      const restored = new Set<string>();
+      const savedSources = new Map<string, ImportTrack>();
+      for (const playlist of playlists) {
+        for (const source of playlist.spotifyImport?.tracks ?? []) {
+          if (typeof source?.spotify_url !== 'string') continue;
+          const id = recordingKey(source);
+          if (id) savedSources.set(id, source);
+        }
+      }
+      for (const saved of playlistDownloads.value) {
+        const name = saved.path.split(/[\\/]/).pop() ?? '';
+        const id = recordingKeyFromFilename(name);
+        if (!id || restored.has(id)) continue;
+        restored.add(id);
+        const source = savedSources.get(id);
+        const downloaded: LibraryTrack = { name, title: source?.linked_recording_id ? saved.title : source?.title ?? saved.title,
+          artist: source?.linked_recording_id ? saved.artist : source?.artists ?? saved.artist, path: saved.path,
+          duration: saved.duration ?? source?.duration, artworkDataUrl: saved.artwork_data_url,
+          artworkUrl: saved.artwork_url ?? savedAlbumArtwork(saved.path) ?? source?.artwork_url,
+          playlistRecordingId: id, downloadStatus: undefined };
+        const placeholder = tracks.find((track) => track.playlistRecordingId === id);
+        if (placeholder) Object.assign(placeholder, downloaded);
+        else tracks.push(downloaded);
+        void ensureTrackArtwork(placeholder ?? downloaded).then(scheduleDownloadRender);
+      }
+    } else console.error('Could not restore playlist downloads:', playlistDownloads.reason);
+    restoreMissingPlaylistTracks();
+    renderLibrary();
+  });
 }
 
 if (document.readyState === 'loading') {

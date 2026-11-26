@@ -115,30 +115,174 @@
               </select>
               <button class="glass-btn" id="add-track-to-playlist" type="button" disabled>Add track</button>
             </div>
+            <div class="playlist-import-summary" id="playlist-import-summary" hidden>
+              <div class="playlist-import-result">
+                <p id="playlist-import-summary-text" aria-live="polite"></p>
+                <button class="glass-btn" id="cancel-playlist-summary" type="button" hidden>Cancel remaining</button>
+              </div>
+              <details class="playlist-failed-imports" id="playlist-failed-imports" hidden>
+                <summary id="playlist-failed-imports-label">Failed imports</summary>
+                <ul id="playlist-import-unavailable" aria-label="Unavailable songs"></ul>
+                <div class="playlist-import-actions">
+                  <button class="glass-btn" id="retry-unavailable-tracks" type="button">Retry All</button>
+                  <button class="glass-btn" id="dismiss-failed-imports" type="button">Dismiss failures</button>
+                </div>
+              </details>
+            </div>
             <div class="playlist-track-list" id="playlist-tracks" aria-label="Playlist tracks"></div>
           </div>
         </div>
       </section>
-      <section class="glass-panel queue-screen lyrics-screen" id="lyrics-screen" aria-label="Word by word lyrics" hidden>
+      <section class="glass-panel queue-screen lyrics-screen" id="lyrics-screen" aria-label="Lyrics" hidden>
         <div class="lyrics-header">
           <div>
             <h2 id="lyrics-track-heading">Lyrics</h2>
-            <p id="lyrics-status" aria-live="polite">Only exact word-synchronized matches are shown.</p>
+            <p id="lyrics-status" aria-live="polite"></p>
           </div>
         </div>
+        <details class="lyric-controls" id="lyric-controls" hidden>
+          <summary>Lyrics source &amp; timing</summary>
+          <div class="lyric-controls-fields">
+            <label for="lyric-source-select">Source</label>
+            <select class="glass-input" id="lyric-source-select"></select>
+            <span id="lyric-offset-label">Timing offset</span>
+            <div class="lyric-offset-controls" role="group" aria-labelledby="lyric-offset-label">
+              <button class="glass-btn" id="lyric-offset-earlier" type="button" aria-label="Show lyrics 0.5 seconds earlier" title="Earlier by 0.5 seconds">−</button>
+              <output id="lyric-offset-value" aria-live="polite">0.0 s</output>
+              <button class="glass-btn" id="lyric-offset-later" type="button" aria-label="Show lyrics 0.5 seconds later" title="Later by 0.5 seconds">+</button>
+              <button class="glass-btn" id="lyric-offset-reset" type="button" aria-label="Reset lyrics timing offset">Reset</button>
+            </div>
+          </div>
+          <div class="lyric-source-availability" id="lyric-source-availability" hidden>
+            <span id="lyric-source-message" aria-live="polite"></span>
+            <button class="glass-btn" id="lyric-source-retry" type="button">Retry sources</button>
+          </div>
+        </details>
         <div class="lyrics-word-list" id="lyrics-word-list" aria-label="Synchronized lyrics"></div>
       </section>
       <dialog class="settings-dialog" id="settings-dialog" aria-labelledby="settings-title">
-        <div class="settings-scroll-content">
-          <div class="settings-dialog-header">
-            <h2 id="settings-title">Settings</h2>
-            <button class="settings-close" id="settings-close" type="button" aria-label="Close settings">&times;</button>
-          </div>
-          <nav class="settings-tabs" id="settings-tabs" data-index="0" role="tablist" aria-label="Settings sections">
+        <div class="settings-dialog-header">
+          <h2 id="settings-title">Settings</h2>
+          <button class="settings-close" id="settings-close" type="button" aria-label="Close settings">&times;</button>
+        </div>
+        <nav class="settings-tabs" id="settings-tabs" data-index="0" role="tablist" aria-label="Settings sections">
             <button class="settings-tab is-active" id="tab-appearance" type="button" role="tab" aria-selected="true" aria-controls="settings-appearance" data-settings-tab="appearance">Appearance</button>
             <button class="settings-tab" id="tab-music" type="button" role="tab" aria-selected="false" aria-controls="settings-music" data-settings-tab="music">Music</button>
             <button class="settings-tab" id="tab-library" type="button" role="tab" aria-selected="false" aria-controls="settings-library" data-settings-tab="library">Library &amp; Import</button>
-          </nav>
+          <button class="settings-tab" id="tab-island" type="button" role="tab" aria-selected="false" aria-controls="settings-island" data-settings-tab="island">Refract Island</button>
+        </nav>
+        <div class="settings-scroll-content">
+          <section class="settings-tab-panel island-settings" id="settings-island" role="tabpanel" aria-labelledby="tab-island" data-settings-panel="island" hidden>
+            <form class="island-settings-form">
+              <label class="island-switch-row settings-switch-row island-settings-master">
+                <span>Enable Refract Island</span>
+                <input class="settings-switch-input" type="checkbox" name="enabled" role="switch" />
+                <span class="settings-switch" aria-hidden="true"><span></span></span>
+              </label>
+              <details class="settings-disclosure island-settings-group" name="island-settings">
+                <summary>Activation &amp; behaviour</summary>
+                <div class="island-settings-body">
+                  <div class="island-fields">
+                    <label class="island-field">
+                      <span>Monitor</span>
+                      <select class="glass-input" name="monitor"><option value="">Monitor under cursor</option></select>
+                    </label>
+                    <label class="island-field">
+                      <span>Top-edge trigger area</span>
+                      <select class="glass-input" name="region">
+                        <option value="center">Centre 40%</option>
+                        <option value="full">Full width</option>
+                        <option value="left">Left quarter</option>
+                        <option value="right">Right quarter</option>
+                      </select>
+                    </label>
+                    <label class="island-field">
+                      <span>Reveal delay <span class="island-unit">(ms)</span></span>
+                      <input class="glass-input" name="activationDelay" type="number" min="0" max="3000" step="1" />
+                    </label>
+                    <label class="island-field">
+                      <span>Hide delay <span class="island-unit">(ms)</span></span>
+                      <input class="glass-input" name="dismissalDelay" type="number" min="0" max="5000" step="1" />
+                    </label>
+                  </div>
+                  <div class="island-switches">
+                    <label class="island-switch-row settings-switch-row">
+                      <span>Keyboard shortcut <kbd>Ctrl + Alt + I</kbd></span>
+                      <input class="settings-switch-input" type="checkbox" name="shortcut" role="switch" />
+                      <span class="settings-switch" aria-hidden="true"><span></span></span>
+                    </label>
+                    <label class="island-switch-row settings-switch-row">
+                      <span>Show over maximised apps</span>
+                      <input class="settings-switch-input" type="checkbox" name="maximized" role="switch" />
+                      <span class="settings-switch" aria-hidden="true"><span></span></span>
+                    </label>
+                    <label class="island-switch-row settings-switch-row">
+                      <span>Show over fullscreen apps and games</span>
+                      <input class="settings-switch-input" type="checkbox" name="fullscreen" role="switch" />
+                      <span class="settings-switch" aria-hidden="true"><span></span></span>
+                    </label>
+                  </div>
+                </div>
+              </details>
+              <details class="settings-disclosure island-settings-group" name="island-settings">
+                <summary>Appearance</summary>
+                <div class="island-settings-body">
+                  <div class="island-fields">
+                    <label class="island-field">
+                      <span>Panel width <span class="island-unit">(px)</span></span>
+                      <input class="glass-input" name="width" type="number" min="480" max="1400" step="1" />
+                    </label>
+                    <label class="island-field">
+                      <span>Panel height <span class="island-unit">(px)</span></span>
+                      <input class="glass-input" name="height" type="number" min="250" max="900" step="1" />
+                    </label>
+                    <label class="island-field">
+                      <span>Corner radius <span class="island-unit">(px)</span></span>
+                      <input class="glass-input" name="radius" type="number" min="0" max="48" step="1" />
+                    </label>
+                    <label class="island-field">
+                      <span>Opacity <span class="island-unit">(%)</span></span>
+                      <input class="glass-input" name="opacity" type="number" min="70" max="100" step="1" />
+                    </label>
+                    <label class="island-field">
+                      <span>Animation duration <span class="island-unit">(ms)</span></span>
+                      <input class="glass-input" name="animation" type="number" min="0" max="600" step="1" />
+                    </label>
+                    <label class="island-field">
+                      <span>Accent colour</span>
+                      <span class="island-colour-field">
+                        <input name="accent" type="color" />
+                        <output aria-hidden="true"></output>
+                      </span>
+                    </label>
+                  </div>
+                </div>
+              </details>
+              <details class="settings-disclosure island-settings-group" name="island-settings">
+                <summary>Modules</summary>
+                <div class="island-settings-body">
+                  <p class="island-module-hint" id="island-module-hint">Choose which tabs appear and use the arrows to set their order.</p>
+                  <ol class="island-module-order" aria-label="Island tabs" aria-describedby="island-module-hint"></ol>
+                  <div class="island-switches">
+                    <label class="island-switch-row settings-switch-row">
+                      <span>Music visualiser</span>
+                      <input class="settings-switch-input" type="checkbox" name="visualizer" role="switch" />
+                      <span class="settings-switch" aria-hidden="true"><span></span></span>
+                    </label>
+                    <label class="island-switch-row settings-switch-row">
+                      <span>Keep clipboard history while Island is enabled</span>
+                      <input class="settings-switch-input" type="checkbox" name="clipboard" role="switch" />
+                      <span class="settings-switch" aria-hidden="true"><span></span></span>
+                    </label>
+                  </div>
+                </div>
+              </details>
+            </form>
+            <footer class="island-settings-footer">
+              <p role="status"></p>
+              <button class="glass-btn settings-reset-button" type="button" data-reset>Restore defaults</button>
+            </footer>
+          </section>
           <section class="settings-tab-panel settings-preferences" id="settings-appearance" role="tabpanel" aria-labelledby="tab-appearance" data-settings-panel="appearance" aria-label="Appearance preferences">
           <div class="background-video-settings">
             <h3>Video background</h3>
@@ -172,19 +316,30 @@
             <label for="background-blur">Background blur</label>
             <div class="settings-range-control"><input id="background-blur" type="range" min="0" max="48" step="1" /><output id="background-blur-value" for="background-blur">24px</output></div>
           </div>
+          <button class="glass-btn settings-reset-button" id="reset-blur-transparency" type="button" aria-label="Reset transparency and blur to defaults">Reset to defaults</button>
+            </div>
+          </details>
           <label class="settings-preference settings-switch-row" for="ambient-glow-toggle">
             <span>Ambient Artwork Glow</span>
             <input id="ambient-glow-toggle" class="settings-switch-input" type="checkbox" role="switch" checked />
             <span class="settings-switch" aria-hidden="true"><span></span></span>
           </label>
-            </div>
-          </details>
-          <button class="glass-btn settings-reset-button" id="reset-settings" type="button">Reset to defaults</button>
+          <div class="settings-preference">
+            <label for="lyric-style-select">Lyric style</label>
+            <select class="glass-input" id="lyric-style-select">
+              <option value="classic">Classic (existing)</option>
+              <option value="floating">Apple Music Inspired — Floating</option>
+              <option value="still">Apple Music Inspired — Still</option>
+              <option value="karaoke">Clean Karaoke</option>
+              <option value="neon">White Neon Glow</option>
+              <option value="focus">Minimal Focus</option>
+            </select>
+          </div>
           </section>
           <section class="settings-tab-panel settings-preferences" id="settings-music" role="tabpanel" aria-labelledby="tab-music" data-settings-panel="music" aria-label="Music preferences" hidden>
           <div class="settings-preference">
             <span id="audio-source-label">Default audio source</span>
-            <div class="settings-segmented" id="default-audio-source" data-index="0" role="group" aria-labelledby="audio-source-label" style="--segment-count: 3">
+            <div class="settings-segmented" id="default-audio-source" data-index="0" role="group" aria-labelledby="audio-source-label">
               <button type="button" class="settings-segment is-active" data-value="auto" aria-pressed="true">Auto</button>
               <button type="button" class="settings-segment" data-value="youtube-music" aria-pressed="false">YouTube Music</button>
               <button type="button" class="settings-segment" data-value="soundcloud" aria-pressed="false">SoundCloud</button>
@@ -192,7 +347,7 @@
           </div>
           <div class="settings-preference">
             <span id="audio-format-label">Audio format</span>
-            <div class="settings-segmented" id="audio-format" data-index="0" role="group" aria-labelledby="audio-format-label" style="--segment-count: 2">
+            <div class="settings-segmented" id="audio-format" data-index="0" role="group" aria-labelledby="audio-format-label">
               <button type="button" class="settings-segment is-active" data-value="m4a" aria-pressed="true">M4A (Fast)</button>
               <button type="button" class="settings-segment" data-value="mp3" aria-pressed="false">MP3</button>
             </div>
@@ -210,12 +365,13 @@
             <button class="glass-btn" id="import-audio" type="button">Import audio files</button>
           </div>
           <div class="settings-import-divider" aria-hidden="true"></div>
-          <h3 id="settings-import-title">Import from Spotify</h3>
-          <input id="spotify-link" class="glass-input" type="url" placeholder="Paste a Spotify track, album, or playlist link" />
-          <button class="glass-btn" id="search-spotify" type="button">Search Spotify</button>
+          <h3 id="settings-import-title">Import from a link</h3>
+          <input id="spotify-link" class="glass-input" type="url" aria-label="Spotify, YouTube Music, or SoundCloud link" placeholder="Spotify, YouTube Music, or SoundCloud link" />
+          <button class="glass-btn" id="search-spotify" type="button">Check link</button>
           <p class="search-status" id="search-status" aria-live="polite"></p>
           <div class="download-all-row" id="download-all-row" hidden>
-            <button class="glass-btn primary" id="download-all" type="button">Download all</button>
+            <button class="glass-btn primary" id="download-all" type="button">Import into Playlists</button>
+            <button class="glass-btn" id="cancel-playlist-import" type="button" hidden>Cancel remaining</button>
           </div>
           <div class="spotify-results" id="spotify-results"></div>
           <div class="settings-storage">
@@ -227,6 +383,15 @@
             <p id="storage-status" aria-live="polite"></p>
           </div>
           </section>
+        </div>
+      </dialog>
+      <dialog class="glass-panel delete-track-dialog" id="delete-track-dialog" aria-labelledby="delete-track-title">
+        <h2 id="delete-track-title"></h2>
+        <p id="delete-track-message"></p>
+        <p id="delete-track-error" role="alert"></p>
+        <div class="delete-track-actions">
+          <button class="glass-btn" id="delete-track-cancel" type="button" autofocus>Cancel</button>
+          <button class="glass-btn primary" id="delete-track-confirm" type="button"></button>
         </div>
       </dialog>
     </div>

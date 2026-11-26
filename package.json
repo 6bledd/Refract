@@ -6,6 +6,7 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc && vite build",
+    "media:windows": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/prepare-media-windows.ps1",
     "preview": "vite preview",
     "tauri": "tauri"
   },
