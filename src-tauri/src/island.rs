@@ -41,19 +41,47 @@ mod platform {
         WebviewWindowBuilder,
     };
     use windows_sys::Win32::{
-        Foundation::{HWND, LPARAM, POINT, RECT},
+        Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
+        Graphics::Dwm::{
+            DWMNCRP_DISABLED, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_NCRENDERING_POLICY,
+            DwmSetWindowAttribute,
+        },
         Graphics::Gdi::*,
         UI::{
             Input::KeyboardAndMouse::*,
             Shell::{
                 ABE_BOTTOM, ABE_LEFT, ABE_RIGHT, ABE_TOP, ABM_GETAUTOHIDEBAREX, APPBARDATA,
-                SHAppBarMessage,
+                DefSubclassProc, RemoveWindowSubclass, SHAppBarMessage, SetWindowSubclass,
             },
             WindowsAndMessaging::*,
         },
     };
 
     const LABEL: &str = "refract-island";
+    const FRAME_SUBCLASS: usize = 1;
+
+    unsafe extern "system" fn frameless_window(
+        hwnd: HWND,
+        message: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+        id: usize,
+        _: usize,
+    ) -> LRESULT {
+        unsafe {
+            match message {
+                WM_NCCALCSIZE | WM_NCPAINT => 0,
+                // Update activation state without asking Windows to repaint a caption.
+                WM_NCACTIVATE => DefSubclassProc(hwnd, message, wparam, -1),
+                WM_NCHITTEST => HTCLIENT as LRESULT,
+                WM_NCDESTROY => {
+                    RemoveWindowSubclass(hwnd, Some(frameless_window), id);
+                    DefSubclassProc(hwnd, message, wparam, lparam)
+                }
+                _ => DefSubclassProc(hwnd, message, wparam, lparam),
+            }
+        }
+    }
 
     thread_local! {
         static MAIN_ENVIRONMENT: std::cell::RefCell<Option<webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Environment>> =
@@ -276,7 +304,7 @@ mod platform {
         app: &AppHandle,
         monitor: &Monitor,
         config: &IslandConfig,
-        signals: &Signals,
+        signals: &Arc<Signals>,
     ) -> tauri::Result<()> {
         signals
             .previous
@@ -309,6 +337,27 @@ mod platform {
                         .shadow(false)
                         .with_environment(environment);
                 let window = builder.build()?;
+                let hwnd = window.hwnd()?.0 as HWND;
+                unsafe {
+                    if SetWindowSubclass(hwnd, Some(frameless_window), FRAME_SUBCLASS, 0) == 0 {
+                        let _ = window.destroy();
+                        return Err(std::io::Error::last_os_error().into());
+                    }
+                    DwmSetWindowAttribute(
+                        hwnd,
+                        DWMWA_NCRENDERING_POLICY as u32,
+                        (&DWMNCRP_DISABLED as *const i32).cast(),
+                        std::mem::size_of::<i32>() as u32,
+                    );
+                    // Windows 11 supports explicit border suppression. The
+                    // non-client policy above also covers older versions.
+                    DwmSetWindowAttribute(
+                        hwnd,
+                        DWMWA_BORDER_COLOR as u32,
+                        (&DWMWA_COLOR_NONE as *const u32).cast(),
+                        std::mem::size_of::<u32>() as u32,
+                    );
+                }
                 log("window created");
                 window
             }
@@ -325,23 +374,28 @@ mod platform {
         let work = safe_work_area(monitor, physical(4));
         let width = physical(config.width.clamp(480, 1400)).min(work.right - work.left);
         let height = physical(config.height.clamp(250, 900)).min(work.bottom - work.top);
-        let radius = physical(config.radius.min(48));
         let screen_center = (monitor.bounds.left + monitor.bounds.right) / 2;
         let left = (screen_center - width / 2).clamp(work.left, work.right - width);
         window.set_position(PhysicalPosition::new(left, work.top))?;
         window.set_size(PhysicalSize::new(width as u32, height as u32))?;
         let hwnd = window.hwnd()?.0 as HWND;
+        // Clear any region from a reused window before it becomes visible.
+        if unsafe { SetWindowRgn(hwnd, null_mut(), 0) } == 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
         unsafe {
+            let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
+            SetWindowLongPtrW(
+                hwnd,
+                GWL_STYLE,
+                ((style | WS_POPUP) & !(WS_CAPTION | WS_THICKFRAME | WS_SYSMENU)) as isize,
+            );
             let styles = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
             SetWindowLongPtrW(
                 hwnd,
                 GWL_EXSTYLE,
                 ((styles | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE) & !WS_EX_APPWINDOW) as isize,
             );
-            let clip = CreateRoundRectRgn(0, 0, width + 1, height + 1, radius * 2, radius * 2);
-            if !clip.is_null() && SetWindowRgn(hwnd, clip, 0) == 0 {
-                DeleteObject(clip);
-            }
             if SetWindowPos(
                 hwnd,
                 HWND_TOPMOST,
@@ -349,7 +403,7 @@ mod platform {
                 work.top,
                 width,
                 height,
-                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_FRAMECHANGED,
             ) == 0
             {
                 return Err(std::io::Error::last_os_error().into());
@@ -364,7 +418,7 @@ mod platform {
     fn post(
         app: &AppHandle,
         signals: &Arc<Signals>,
-        action: impl FnOnce(&AppHandle, &Signals) + Send + 'static,
+        action: impl FnOnce(&AppHandle, &Arc<Signals>) + Send + 'static,
     ) {
         let handle = app.clone();
         let signals = signals.clone();
@@ -439,7 +493,11 @@ mod platform {
                 let mut rect = RECT::default();
                 let inside = !hwnd.is_null()
                     && unsafe { GetWindowRect(hwnd, &mut rect) } != 0
-                    && contains(rect, point);
+                    && contains(rect, point)
+                    && unsafe {
+                        let hovered = WindowFromPoint(point);
+                        hovered == hwnd || IsChild(hwnd, hovered) != 0
+                    };
                 let unavailable = unsafe {
                     MonitorFromPoint(
                         POINT {

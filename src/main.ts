@@ -1,3 +1,8 @@
+import { createPlayerIcon } from './player-icons';
+import { artworkAccent, artworkGlow } from './artwork-colour';
+import { bindSeekVisual } from './player-seek';
+import { buildLyricLines, createLyricRenderer, scrollToLyric } from './lyric-renderer';
+import { createArtworkVisualizer } from './artwork-visualizer';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { Channel, convertFileSrc, invoke } from '@tauri-apps/api/core';
 import { chooseLyricMatch, fetchLrcLib, fetchLrcMux, readLyricPreferences, type LyricMatch, type LyricWord } from './lyrics-sources';
@@ -151,6 +156,11 @@ function initializeControls() {
   });
 
   const settingsDialog = document.getElementById('settings-dialog') as HTMLDialogElement | null;
+  document.querySelector('.settings-button')?.append(createPlayerIcon('settings'));
+  document.querySelector('#toggle-library-search')?.append(createPlayerIcon('search'));
+  document.querySelector('#previous-track')?.append(createPlayerIcon('previous'));
+  document.querySelector('#next-track')?.append(createPlayerIcon('next'));
+  document.querySelector('.volume-control')?.prepend(createPlayerIcon('audio'));
   const settingsButton = document.querySelector<HTMLButtonElement>('.settings-button');
   let settingsButtonPlaceholder: HTMLSpanElement | null = null;
   let settingsButtonWasDisabled = false;
@@ -529,12 +539,11 @@ function initializeControls() {
   const title = document.getElementById('track-title');
   const artist = document.getElementById('track-artist');
   const playButton = document.getElementById('toggle-playback');
+  playButton?.append(createPlayerIcon('play'));
   const volumeSlider = document.getElementById('volume-slider') as HTMLInputElement | null;
   const setPlaybackButton = (playing: boolean) => {
     if (!playButton) return;
-    playButton.innerHTML = playing
-      ? '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 5h4v14H7zM14 5h4v14h-4z" /></svg>'
-      : '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5l11 7-11 7z" /></svg>';
+    playButton.replaceChildren(createPlayerIcon(playing ? 'pause' : 'play'));
     playButton.setAttribute('aria-label', playing ? 'Pause' : 'Play');
     playButton.title = playing ? 'Pause' : 'Play';
   };
@@ -543,20 +552,8 @@ function initializeControls() {
     if (audio) audio.volume = Number(volumeSlider.value);
   });
   const seek = document.getElementById('seek-slider') as HTMLInputElement | null;
-  const seekWavePath = document.querySelector<SVGPathElement>('.seek-wave-base');
-  const seekWaveProgress = document.getElementById('seek-wave-progress') as SVGPathElement | null;
-  const seekWaveDot = document.getElementById('seek-wave-dot');
-  const seekControl = seekWaveDot?.parentElement;
-  let seekControlWidth = seekControl?.getBoundingClientRect().width ?? 0;
-  let seekControlHeight = seekControl?.getBoundingClientRect().height ?? 0;
-  let seekWaveLength = 0;
-  try { seekWaveLength = seekWavePath?.getTotalLength() ?? 0; } catch { /* SVG can initialize after layout. */ }
-  if (seekControl && typeof ResizeObserver !== 'undefined') {
-    new ResizeObserver(([entry]) => {
-      seekControlWidth = entry.contentRect.width;
-      seekControlHeight = entry.contentRect.height;
-    }).observe(seekControl);
-  }
+  const seekControl = seek?.parentElement;
+  const updateSeekVisual = seekControl ? bindSeekVisual(seekControl).update : () => {};
   const artwork = document.getElementById('artwork-placeholder');
   let tracks: LibraryTrack[] = [];
   let currentTrack = -1;
@@ -596,10 +593,9 @@ function initializeControls() {
   const lyricReducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
   let lyricStyle = 'classic';
   let lyricWords: LyricWord[] = [];
-  let lyricWordElements: HTMLElement[] = [];
   let lyricLineElements: HTMLElement[] = [];
   let activeLyricLine = -1;
-  let glowingLyricWords = new Set<number>();
+  let lyricRenderer = createLyricRenderer([], [], []);
   let lyricRequest: AbortController | undefined;
   let lyricPreferencesKey = '';
   let lyricPreferences = readLyricPreferences('');
@@ -638,27 +634,12 @@ function initializeControls() {
   };
   const renderLyricMatch = (match?: LyricMatch) => {
     lyricWords = match?.words ?? [];
-    lyricWordElements = [];
     lyricLineElements = [];
     activeLyricLine = -2;
-    glowingLyricWords.clear();
     if (!lyricWordList) return;
-    const fragment = document.createDocumentFragment();
-    lyricWords.forEach((word, index) => {
-      let line = lyricLineElements[word.line];
-      if (!line) {
-        line = document.createElement('p');
-        line.className = 'lyrics-line';
-        line.classList.toggle('has-line-timing', !!word.lineOnly);
-        lyricLineElements[word.line] = line;
-        fragment.append(line);
-      }
-      const element = document.createElement('span');
-      element.className = 'lyrics-word';
-      element.textContent = word.text;
-      line.append(element);
-      lyricWordElements[index] = element;
-    });
+    const { fragment, lyricWordElements, lyricLineElements: lines } = buildLyricLines(lyricWords);
+    lyricLineElements = lines;
+    lyricRenderer = createLyricRenderer(lyricWords, lyricWordElements, lines);
     lyricWordList.replaceChildren(fragment);
     lyricWordList.scrollTop = 0;
     updateLyrics(audio?.currentTime ?? 0);
@@ -775,106 +756,19 @@ function initializeControls() {
   });
   const scrollToLyricLine = (smooth: boolean) => {
     if (!lyricWordList || lyricsScreen?.hidden) return;
-    const line = lyricLineElements[activeLyricLine];
-    // Layout offsets keep the scroll target steady during the floating animation.
-    const top = line ? line.offsetTop + (line.offsetHeight - lyricWordList.clientHeight) / 2 : 0;
-    lyricWordList.scrollTo({ top, behavior: smooth && !lyricReducedMotion.matches ? 'smooth' : 'instant' });
+    scrollToLyric(lyricWordList, lyricLineElements[activeLyricLine], smooth && !lyricReducedMotion.matches);
   };
   const updateLyrics = (playbackTime: number) => {
     if (lyricsScreen?.hidden || !lyricWords.length) return;
-    const time = playbackTime - lyricPreferences.offset;
-    let latestStarted = -1;
-    for (let index = 0; index < lyricWords.length; index += 1) {
-      if (time >= lyricWords[index].start) latestStarted = index;
-    }
-    const nextLine = latestStarted >= 0 ? lyricWords[latestStarted].line : -1;
-    const classic = lyricStyle === 'classic';
-    const lineChanged = nextLine !== activeLyricLine;
-    if (lineChanged) {
-      activeLyricLine = nextLine;
-      lyricLineElements.forEach((element, lineIndex) => {
-        const distance = nextLine >= 0 ? Math.abs(lineIndex - nextLine) : Number.POSITIVE_INFINITY;
-        element.classList.toggle('is-current', distance === 0);
-        element.classList.toggle('is-nearby', distance === 1);
-        if (classic) {
-          const classicDistance = nextLine >= 0 ? distance : lineIndex + 1;
-          element.style.setProperty('--classic-blur', `${Math.min(classicDistance * 0.9, 4)}px`);
-          element.style.setProperty('--classic-opacity', String(Math.max(0.2, 1 - classicDistance * 0.18)));
-          element.style.setProperty('--classic-scale', String(Math.max(0.94, 1 - classicDistance * 0.015)));
-        }
-      });
-    }
-    const nextGlowing = new Set<number>();
-    const ease = (progress: number) => {
-      const clamped = Math.max(0, Math.min(1, progress));
-      return clamped * clamped * (3 - 2 * clamped);
-    };
-    const handoff = (left: LyricWord, right: LyricWord) => {
-      const gap = right.start - left.end;
-      if (left.lineOnly || right.lineOnly || left.line !== right.line || gap < -0.04 || gap > 0.10) return undefined;
-      const center = (left.end + right.start) / 2;
-      // Cover the whole gap and ease into both words, even on very short syllables.
-      const halfWidth = Math.max(0, gap / 2) +
-        Math.min(0.09, (left.end - left.start) * 0.45, (right.end - right.start) * 0.45);
-      return ease((time - center + halfWidth) / (2 * halfWidth));
-    };
-    let firstWord = 0;
-    let afterLastWord = lyricWords.length;
-    if (!classic) {
-      firstWord = Math.max(0, latestStarted);
-      afterLastWord = firstWord;
-      if (latestStarted >= 0 && lyricStyle !== 'focus') {
-        while (firstWord > 0 && lyricWords[firstWord - 1].line === nextLine) firstWord -= 1;
-        afterLastWord = latestStarted + 1;
-      }
-    }
-    for (let index = firstWord; index < afterLastWord; index += 1) {
-      const word = lyricWords[index];
-      if (word.lineOnly) continue;
-      if (!classic) {
-        if (time < word.start) continue;
-        const progress = lyricReducedMotion.matches ? 1 : Math.min(1, (time - word.start) / (word.end - word.start));
-        const style = lyricWordElements[index]?.style;
-        const sweep = `${(progress * 100).toFixed(1)}%`;
-        if (style && style.getPropertyValue('--lyric-sweep') !== sweep) {
-          style.setProperty('--lyric-sweep', sweep);
-          if (lyricStyle !== 'karaoke') style.setProperty('--lyric-glow', progress.toFixed(3));
-        }
-        nextGlowing.add(index);
-        continue;
-      }
-      // Allow for the longest bridged gap plus the easing inside the adjacent word.
-      const trailDuration = 0.36;
-      if (time < word.start - 0.19 || time > word.end + trailDuration) continue;
-      const previous = lyricWords[index - 1];
-      const next = lyricWords[index + 1];
-      const fade = Math.min(0.14, (word.end - word.start) * 0.45);
-      const enter = (previous && handoff(previous, word)) ?? ease((time - word.start) / fade);
-      const leave = (next && handoff(word, next)) ?? ease((time - word.end + fade) / fade);
-      const strength = enter * (1 - leave);
-      const sweep = Math.max(0, Math.min(1, (time - word.start) / (word.end - word.start)));
-      const trail = sweep > 0 ? 1 - ease((time - word.end) / trailDuration) : 0;
-      if (strength > 0 || trail > 0) {
-        nextGlowing.add(index);
-        const style = lyricWordElements[index]?.style;
-        style?.setProperty('--lyric-glow', String(Math.min(1, Math.sqrt(strength) * 1.3)));
-        style?.setProperty('--lyric-trail', String(trail));
-        style?.setProperty('--lyric-sweep', `${sweep * 100}%`);
-      }
-    }
-    for (const index of glowingLyricWords) {
-      if (nextGlowing.has(index)) continue;
-      lyricWordElements[index]?.removeAttribute('style');
-    }
-    glowingLyricWords = nextGlowing;
+    const { activeLine, lineChanged } = lyricRenderer.update(playbackTime - lyricPreferences.offset, lyricStyle, lyricReducedMotion.matches);
+    activeLyricLine = activeLine;
     if (lineChanged) scrollToLyricLine(true);
   };
   const applyLyricStyle = (value: string) => {
     lyricStyle = Array.from(lyricStyleSelect?.options ?? []).some((option) => option.value === value) ? value : 'classic';
     if (lyricStyleSelect) lyricStyleSelect.value = lyricStyle;
     if (lyricsScreen) lyricsScreen.dataset.lyricStyle = lyricStyle;
-    glowingLyricWords.forEach((index) => lyricWordElements[index]?.removeAttribute('style'));
-    glowingLyricWords.clear();
+    lyricRenderer.reset();
     activeLyricLine = -2;
     updateLyrics(audio?.currentTime ?? 0);
   };
@@ -882,6 +776,7 @@ function initializeControls() {
   lyricStyleSelect?.addEventListener('change', () => {
     applyLyricStyle(lyricStyleSelect.value);
     storeSetting(lyricStyleKey, lyricStyle);
+    audio?.dispatchEvent(new Event('refract-lyrics-change'));
   });
   lyricReducedMotion.addEventListener('change', () => {
     updateLyrics(audio?.currentTime ?? 0);
@@ -895,7 +790,6 @@ function initializeControls() {
   let streamingSearchRequest = 0;
 
   const visualizerCanvas = document.getElementById('artwork-visualizer') as HTMLCanvasElement | null;
-  const visualizerContext = visualizerCanvas?.getContext('2d') ?? null;
   let audioContext: AudioContext | null = null;
   let audioAnalyser: AnalyserNode | null = null;
   let audioAnalyserSource: MediaElementAudioSourceNode | null = null;
@@ -904,111 +798,9 @@ function initializeControls() {
   let visualizerSamples: Uint8Array<ArrayBuffer> | null = null;
   let visualizerFrame = 0;
   let visualizerColor = { red: 240, green: 243, blue: 250 };
-  const visualizerPointCount = 160;
-  const visualizerLevels = new Float32Array(visualizerPointCount);
-  const visualizerPoints: Array<[number, number]> = Array.from({ length: visualizerPointCount }, () => [0, 0]);
+  const drawVisualizer = visualizerCanvas && artwork ? createArtworkVisualizer(visualizerCanvas, artwork) : undefined;
+  const drawArtworkVisualizer = (reset = false) => drawVisualizer?.(audio?.paused ? null : visualizerSamples, visualizerColor, reset);
 
-  const drawArtworkVisualizer = () => {
-    if (!visualizerCanvas || !visualizerContext) return;
-    const rect = visualizerCanvas.getBoundingClientRect();
-    if (!rect.width || !rect.height) return;
-    const pixelRatio = window.devicePixelRatio || 1;
-    const pixelWidth = Math.round(rect.width * pixelRatio);
-    const pixelHeight = Math.round(rect.height * pixelRatio);
-    if (visualizerCanvas.width !== pixelWidth || visualizerCanvas.height !== pixelHeight) {
-      visualizerCanvas.width = pixelWidth;
-      visualizerCanvas.height = pixelHeight;
-    }
-    visualizerContext.setTransform(pixelRatio, 0, 0, pixelRatio, 0, 0);
-    visualizerContext.clearRect(0, 0, rect.width, rect.height);
-    visualizerContext.lineCap = 'round';
-    const artworkRect = visualizerCanvas.parentElement?.getBoundingClientRect();
-    if (!artworkRect?.width || !artworkRect.height) return;
-    const left = (rect.width - artworkRect.width) / 2;
-    const top = (rect.height - artworkRect.height) / 2;
-    const right = rect.width - left;
-    const bottom = rect.height - top;
-    const artworkCorner = Number.parseFloat(getComputedStyle(artwork!).borderTopLeftRadius) || 22;
-    const corner = Math.min(artworkCorner, (right - left) / 2, (bottom - top) / 2);
-    const horizontal = right - left - corner * 2;
-    const vertical = bottom - top - corner * 2;
-    const arcLength = (Math.PI * corner) / 2;
-    const perimeter = 2 * horizontal + 2 * vertical + 4 * arcLength;
-    const count = visualizerPointCount;
-    const pointOnRoundedRect = (distance: number): [number, number, number, number] => {
-      let d = distance % perimeter;
-      if (d < horizontal) return [left + corner + d, top, 0, -1];
-      d -= horizontal;
-      if (d < arcLength) {
-        const angle = -Math.PI / 2 + d / corner;
-        return [right - corner + Math.cos(angle) * corner, top + corner + Math.sin(angle) * corner, Math.cos(angle), Math.sin(angle)];
-      }
-      d -= arcLength;
-      if (d < vertical) return [right, top + corner + d, 1, 0];
-      d -= vertical;
-      if (d < arcLength) {
-        const angle = d / corner;
-        return [right - corner + Math.cos(angle) * corner, bottom - corner + Math.sin(angle) * corner, Math.cos(angle), Math.sin(angle)];
-      }
-      d -= arcLength;
-      if (d < horizontal) return [right - corner - d, bottom, 0, 1];
-      d -= horizontal;
-      if (d < arcLength) {
-        const angle = Math.PI / 2 + d / corner;
-        return [left + corner + Math.cos(angle) * corner, bottom - corner + Math.sin(angle) * corner, Math.cos(angle), Math.sin(angle)];
-      }
-      d -= arcLength;
-      if (d < vertical) return [left, bottom - corner - d, -1, 0];
-      d -= vertical;
-      const angle = Math.PI + d / corner;
-      return [left + corner + Math.cos(angle) * corner, top + corner + Math.sin(angle) * corner, Math.cos(angle), Math.sin(angle)];
-    };
-    let lowBandEnergy = 0;
-    if (!audio?.paused && visualizerSamples?.length) {
-      const lowBandCount = Math.min(96, visualizerSamples.length);
-      for (let bin = 0; bin < lowBandCount; bin++) lowBandEnergy += visualizerSamples[bin] ?? 0;
-      lowBandEnergy = Math.pow((lowBandEnergy / lowBandCount) / 255, 0.62);
-    }
-    for (let index = 0; index < count; index++) {
-      let localEnergy = 0;
-      if (!audio?.paused && visualizerSamples?.length) {
-        const position = (index / count) ** 1.15;
-        const firstBin = Math.floor(position * visualizerSamples.length * 0.68);
-        const binCount = Math.min(12, visualizerSamples.length - firstBin);
-        for (let bin = 0; bin < binCount; bin++) localEnergy += visualizerSamples[firstBin + bin] ?? 0;
-        localEnergy = Math.pow((localEnergy / Math.max(1, binCount)) / 255, 0.78);
-      }
-      const targetLevel = Math.min(0.82, localEnergy * 0.62 + lowBandEnergy * 0.38);
-      const smoothing = targetLevel > visualizerLevels[index] ? 0.13 : 0.08;
-      visualizerLevels[index] += (targetLevel - visualizerLevels[index]) * smoothing;
-    }
-    for (let index = 0; index < count; index++) {
-      let neighborhood = 0;
-      for (let offset = -4; offset <= 4; offset++) {
-        const weight = 5 - Math.abs(offset);
-        neighborhood += visualizerLevels[(index + offset + count) % count] * weight;
-      }
-      const level = neighborhood / 25;
-      const [x, y, nx, ny] = pointOnRoundedRect((index / count) * perimeter);
-      const distance = 4 + level * 13;
-      visualizerPoints[index][0] = x + nx * distance;
-      visualizerPoints[index][1] = y + ny * distance;
-    }
-    visualizerContext.beginPath();
-    for (let index = 0; index < count; index++) {
-      const current = visualizerPoints[index];
-      const next = visualizerPoints[(index + 1) % count];
-      if (index === 0) visualizerContext.moveTo((visualizerPoints[count - 1][0] + current[0]) / 2, (visualizerPoints[count - 1][1] + current[1]) / 2);
-      visualizerContext.quadraticCurveTo(current[0], current[1], (current[0] + next[0]) / 2, (current[1] + next[1]) / 2);
-    }
-    visualizerContext.closePath();
-    visualizerContext.strokeStyle = `rgba(${visualizerColor.red}, ${visualizerColor.green}, ${visualizerColor.blue}, 0.82)`;
-    visualizerContext.lineWidth = 2;
-    visualizerContext.shadowColor = `rgba(${visualizerColor.red}, ${visualizerColor.green}, ${visualizerColor.blue}, 0.3)`;
-    visualizerContext.shadowBlur = 4;
-    visualizerContext.stroke();
-    visualizerContext.shadowBlur = 0;
-  };
   const animateArtworkVisualizer = () => {
     if (!audio || audio.paused || !visualizerMonitor || visualizerMonitor.paused || !audioAnalyser || !visualizerSamples) {
       visualizerFrame = 0;
@@ -1136,13 +928,9 @@ function initializeControls() {
         const averageGreen = Math.round(green / count);
         const averageBlue = Math.round(blue / count);
         if (audio) audio.dataset.coverTint = `${averageRed} ${averageGreen} ${averageBlue}`;
-        visualizerColor = {
-          red: Math.round(averageRed * 0.68 + 255 * 0.32),
-          green: Math.round(averageGreen * 0.68 + 255 * 0.32),
-          blue: Math.round(averageBlue * 0.68 + 255 * 0.32),
-        };
+        visualizerColor = artworkAccent(averageRed, averageGreen, averageBlue);
         if (ambientArtworkGlow) {
-          document.body.style.setProperty('--album-glow', `rgba(${averageRed}, ${averageGreen}, ${averageBlue}, 0.55)`);
+          document.body.style.setProperty('--album-glow', artworkGlow(averageRed, averageGreen, averageBlue));
         } else {
           document.body.style.removeProperty('--album-glow');
         }
@@ -1158,26 +946,7 @@ function initializeControls() {
     ? ''
     : `${Math.floor(duration / 60)}:${String(Math.floor(duration % 60)).padStart(2, '0')}`;
 
-  const updateSeekVisual = (progress: number) => {
-    if (!seekWavePath || !seekWaveProgress || !seekWaveDot) return;
-    try {
-      const amount = Math.max(0, Math.min(100, progress)) / 100;
-      if (!seekWaveLength) seekWaveLength = seekWavePath.getTotalLength();
-      const point = seekWavePath.getPointAtLength(seekWaveLength * amount);
-      if (!seekWaveProgress.style.strokeDasharray) seekWaveProgress.style.strokeDasharray = String(seekWaveLength);
-      seekWaveProgress.style.strokeDashoffset = String(seekWaveLength * (1 - amount));
-      if (seekControlWidth && seekControlHeight) {
-        seekWaveDot.style.left = '0';
-        seekWaveDot.style.top = '0';
-        seekWaveDot.style.transform = `translate3d(${point.x / 1000 * seekControlWidth}px, ${point.y / 48 * seekControlHeight}px, 0) translate(-50%, -50%)`;
-      } else {
-        seekWaveDot.style.left = `${point.x / 1000 * 100}%`;
-        seekWaveDot.style.top = `${point.y / 48 * 100}%`;
-      }
-    } catch {
-      // The range input remains usable if SVG geometry is temporarily unavailable.
-    }
-  };
+
   let seekAnimationFrame = 0;
   let estimatedPlaybackTime = 0;
   let seekFrameTime = 0;
@@ -2421,8 +2190,7 @@ function initializeControls() {
     visualizerMonitor?.pause();
     if (visualizerFrame) cancelAnimationFrame(visualizerFrame);
     visualizerFrame = 0;
-    visualizerLevels.fill(0);
-    drawArtworkVisualizer();
+    drawArtworkVisualizer(true);
     if (seekAnimationFrame) cancelAnimationFrame(seekAnimationFrame);
     seekAnimationFrame = 0;
     seekFrameTime = 0;
@@ -2438,31 +2206,20 @@ function initializeControls() {
       void audio.play().catch(console.error);
     } else advancePlayback(1);
   });
-  setupIslandSettings(readSetting, storeSetting, audio, (includeArtwork, visualizer) => {
+  setupIslandSettings(readSetting, storeSetting, audio, (includeArtwork, includeLyrics) => {
     const track = tracks[currentTrack];
     const time = audio?.currentTime ?? 0;
-    const lyricTime = time - lyricPreferences.offset;
-    let active = -1;
-    for (let index = lyricWords.length - 1; index >= 0; index -= 1) {
-      if (lyricWords[index].start <= lyricTime) {
-        active = lyricWords[index].line;
-        break;
-      }
-    }
-    const lines = Array.from({ length: 3 }, (_, index) => {
-      const line = lyricLineElements[active + index];
-      return line ? Array.from(line.children, (word) => word.textContent?.trim() ?? '').join(' ') : '';
-    });
     return {
       title: track?.title || track?.name || '',
       artist: track?.artist || '',
       artwork: includeArtwork ? audio?.dataset.cover ?? '' : undefined,
       time, duration: Number.isFinite(audio?.duration) ? audio!.duration : 0,
       playing: !!audio && !audio.paused,
-      lyrics: lines,
+      lyrics: includeLyrics ? lyricWords : undefined,
+      lyricStyle,
+      lyricOffset: lyricPreferences.offset,
       shuffle: shufflePlayback,
       repeat: repeatTrack,
-      levels: visualizer ? Array.from(visualizerLevels) : undefined,
     };
   }, (command, value) => {
     switch (command) {
@@ -2479,7 +2236,11 @@ function initializeControls() {
         }
         break;
     }
-  }, audio);
+  }, () => {
+    if (!audioAnalyser || !visualizerSamples || visualizerMonitor?.paused) return null;
+    audioAnalyser.getByteFrequencyData(visualizerSamples);
+    return visualizerSamples;
+  });
   audio?.addEventListener('loadedmetadata', () => {
     const activeTrack = tracks[currentTrack];
     if (activeTrack && Number.isFinite(audio.duration) && audio.duration > 0) {

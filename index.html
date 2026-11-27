@@ -6,7 +6,7 @@
     <title>RefractPlayer</title>
     <link rel="stylesheet" href="./src/styles.css" />
   </head>
-  <body>
+  <body class="refract-backdrop">
     <video class="app-background-video" id="app-background-video" muted loop autoplay playsinline hidden></video>
     <div class="app-container">
       <div class="titlebar">
@@ -25,10 +25,6 @@
         </div>
         <div class="titlebar-actions">
           <button class="settings-button" type="button" aria-label="Settings" title="Settings">
-            <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">
-              <circle cx="12" cy="12" r="3" />
-              <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33h-.08a1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1.08-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.08a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1.08 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9v.08a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1.08z" />
-            </svg>
           </button>
         </div>
       </div>
@@ -38,10 +34,6 @@
             <h3 id="library-heading">Library</h3>
             <button class="library-playlist-clear" id="library-playlist-clear" type="button" hidden>All tracks</button>
             <button class="library-search-toggle" id="toggle-library-search" type="button" aria-label="Search library and streaming services" aria-expanded="false" title="Search library and streaming services">
-              <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">
-                <circle cx="10.8" cy="10.8" r="6.4" />
-                <path d="m15.5 15.5 4.2 4.2" />
-              </svg>
             </button>
           </div>
           <input id="library-filter" type="text" placeholder="Search library & streaming services" class="glass-input" hidden />
@@ -68,17 +60,13 @@
           </div>
           <div class="controls">
             <button class="glass-btn transport-button" id="previous-track" type="button" aria-label="Previous track" title="Previous track">
-              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 5v14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" /><path d="M19 6l-10 6 10 6z" /></svg>
             </button>
             <button class="glass-btn primary transport-button transport-play" id="toggle-playback" type="button" aria-label="Play" title="Play">
-              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5l11 7-11 7z" /></svg>
             </button>
             <button class="glass-btn transport-button" id="next-track" type="button" aria-label="Next track" title="Next track">
-              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 5v14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" /><path d="M5 6l10 6-10 6z" /></svg>
             </button>
           </div>
           <div class="volume-control">
-            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 10v4h4l5 4V6l-5 4H4z" /><path class="volume-wave" d="M16 9a5 5 0 0 1 0 6m2-9a8 8 0 0 1 0 12" /></svg>
             <input id="volume-slider" type="range" min="0" max="1" step="0.01" value="1" aria-label="Volume" />
           </div>
           <audio id="audio-player"></audio>
@@ -249,7 +237,7 @@
                       <input class="glass-input" name="animation" type="number" min="0" max="600" step="1" />
                     </label>
                     <label class="island-field">
-                      <span>Accent colour</span>
+                      <span>Idle accent colour</span>
                       <span class="island-colour-field">
                         <input name="accent" type="color" />
                         <output aria-hidden="true"></output>

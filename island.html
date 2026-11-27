@@ -7,14 +7,17 @@
     <link rel="stylesheet" href="/src/island.css" />
   </head>
   <body>
-    <main id="island" aria-label="Refract Island" data-phase="hidden">
+    <main id="island" class="refract-backdrop" aria-label="Refract Island" data-phase="hidden">
       <header class="bar">
-        <nav id="island-nav" aria-label="Island modules"></nav>
-        <button type="button" id="pin" aria-label="Pin Island" aria-pressed="false"></button>
-        <button type="button" id="dismiss" aria-label="Hide Island"></button>
+        <nav class="source-toggle" id="island-nav" aria-label="Island modules"></nav>
+        <div class="bar-actions">
+          <button class="glass-btn" type="button" id="pin" aria-label="Pin Island" aria-pressed="false" data-tooltip="Pin Island"></button>
+          <button class="glass-btn" type="button" id="dismiss" aria-label="Hide Island" data-tooltip="Hide Island"></button>
+        </div>
       </header>
-      <div id="island-content"></div>
+      <div class="refract-scroller" id="island-content"></div>
       <div id="island-status" role="status" hidden></div>
+      <div class="glass-btn" id="island-tooltip" aria-hidden="true" hidden></div>
     </main>
     <script type="module" src="/src/island.ts"></script>
   </body>

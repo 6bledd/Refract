@@ -1,3 +1,5 @@
 :root {
+  --refract-font: -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display", "Helvetica Neue", sans-serif;
+  --refract-idle-background: linear-gradient(135deg, #c8cbd0 0%, #9298a1 48%, #6d737d 100%);
   --refract-glass-highlight: linear-gradient(145deg, rgba(255, 255, 255, 0.16), rgba(255, 255, 255, 0.035));
 }

@@ -1,0 +1,25 @@
+.refract-backdrop::before {
+  position: fixed;
+  z-index: 0;
+  inset: -24px;
+  content: "";
+  background: var(--refract-idle-background);
+  opacity: var(--background-visibility, 1);
+  transition: background-image 500ms ease, opacity 180ms ease, filter 180ms ease;
+}
+
+.refract-backdrop.has-album-cover::before {
+  background-image: radial-gradient(ellipse at 24% 28%, var(--album-glow, transparent), transparent 58%), linear-gradient(rgba(14, 15, 20, 0.48), rgba(14, 15, 20, 0.66)), var(--album-cover);
+  background-position: center;
+  background-size: cover;
+  filter: blur(var(--background-blur, 24px));
+  transform: scale(1.06);
+}
+.glass-panel, :where(#island) .card {
+  background: rgba(255, 255, 255, var(--ui-panel-alpha, 0.04));
+  backdrop-filter: blur(var(--ui-blur, 24px));
+  -webkit-backdrop-filter: blur(var(--ui-blur, 24px));
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  box-shadow: 0 30px 60px rgba(0, 0, 0, 0.4);
+  transition: backdrop-filter 180ms ease, -webkit-backdrop-filter 180ms ease;
+}

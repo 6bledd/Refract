@@ -1,3 +1,5 @@
+import type { LyricWord } from './lyrics-sources';
+
 export const islandSections = ['home', 'applications', 'music', 'audio', 'productivity', 'system'] as const;
 export type IslandSection = typeof islandSections[number];
 
@@ -8,7 +10,7 @@ export const sectionNames: Record<IslandSection, string> = {
 
 export const islandKey = 'glass-player-refract-island';
 export const islandDefaults = {
-  layoutVersion: 2,
+  layoutVersion: 3,
   enabled: false,
   monitor: '',
   region: 'center',
@@ -18,8 +20,8 @@ export const islandDefaults = {
   width: 620,
   height: 292,
   radius: 22,
-  opacity: 79,
-  accent: '#aabffa',
+  opacity: 100,
+  accent: '#c2c2c2',
   fullscreen: false,
   maximized: false,
   shortcut: false,
@@ -38,15 +40,17 @@ export function readIsland(value: string | null): IslandSettings {
     const sections = Array.isArray(saved.sections) ? saved.sections.filter((item) => islandSections.includes(item)) : [];
     const disabled = Array.isArray(saved.disabled) ? saved.disabled.filter((item) => item !== 'home' && islandSections.includes(item)) : [];
     const settings = { ...islandDefaults, ...saved, sections: [...new Set([...sections, ...islandSections])], disabled };
-    if (saved.layoutVersion !== islandDefaults.layoutVersion) {
+    if (typeof settings.accent !== 'string' || /^#aabffa$/i.test(settings.accent)) settings.accent = islandDefaults.accent;
+    if ((saved.layoutVersion ?? 0) < 2) {
       if (saved.width === 840 && saved.height === 440) {
         settings.width = islandDefaults.width;
         settings.height = islandDefaults.height;
       }
       if (saved.opacity === 96) settings.opacity = islandDefaults.opacity;
       if (saved.animation === 180) settings.animation = islandDefaults.animation;
-      settings.layoutVersion = islandDefaults.layoutVersion;
     }
+    if ((saved.layoutVersion ?? 0) < 3 && saved.opacity === 79) settings.opacity = islandDefaults.opacity;
+    settings.layoutVersion = islandDefaults.layoutVersion;
     return settings;
   } catch {
     return { ...islandDefaults };
@@ -60,15 +64,17 @@ export type MusicSnapshot = {
   time: number;
   duration: number;
   playing: boolean;
-  lyrics: string[];
+  lyrics?: LyricWord[];
+  lyricStyle: string;
+  lyricOffset: number;
   shuffle: boolean;
   repeat: boolean;
-  levels?: number[];
 };
 
 export type IslandMessage =
   | { type: 'subscribe' | 'unsubscribe' | 'request' }
   | { type: 'request-tint' }
-  | { type: 'tint'; value: string }
+  | { type: 'tint'; value: string; artwork?: string }
+  | { type: 'spectrum'; samples: Uint8Array | null }
   | { type: 'snapshot'; snapshot: MusicSnapshot }
   | { type: 'command'; name: string; value?: number };

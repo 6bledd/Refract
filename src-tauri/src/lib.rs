@@ -1760,6 +1760,22 @@ mod island_desktop;
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let builder = tauri::Builder::default();
+    #[cfg(all(windows, debug_assertions))]
+    let builder = {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let first_main_load = AtomicBool::new(true);
+        builder.on_page_load(move |webview, payload| {
+            if webview.label() == "main"
+                && matches!(payload.event(), tauri::webview::PageLoadEvent::Finished)
+                && first_main_load.swap(false, Ordering::Relaxed)
+            {
+                let window = webview.window();
+                if let Err(error) = window.show().and_then(|()| window.set_focus()) {
+                    eprintln!("Could not bring the dev window forward: {error}");
+                }
+            }
+        })
+    };
     #[cfg(windows)]
     let builder = builder.manage(island::Island::default()).on_window_event(|window, event| {
         if window.label() == "main" && matches!(event, tauri::WindowEvent::Destroyed) {

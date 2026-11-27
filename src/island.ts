@@ -1,45 +1,16 @@
+import { createPlayerIcon } from './player-icons';
+import { artworkAccent, artworkGlow } from './artwork-colour';
+import { createNotchMask } from './island-mask';
+import { createArtworkVisualizer, type VisualizerColor } from './artwork-visualizer';
+import { buildLyricLines, createLyricRenderer, scrollToLyric } from './lyric-renderer';
+import { bindSeekVisual } from './player-seek';
 import { invoke } from '@tauri-apps/api/core';
 import { islandDefaults, islandKey, readIsland, sectionNames, type IslandMessage, type IslandSection, type MusicSnapshot } from './island-shared';
 
-const icons: Record<string, string> = {
-  home: 'M3 10l9-7 9 7v10h-6v-6H9v6H3z',
-  applications: 'M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4zM14 14h6v6h-6z',
-  music: 'M8 18V5l12-2v13M8 18c0 2-5 3-5 0s5-4 5 0zm12-2c0 2-5 3-5 0s5-4 5 0z',
-  audio: 'M3 9h4l5-4v14l-5-4H3zm13 0a4 4 0 010 6m2-9a8 8 0 010 12',
-  muted: 'M3 9h4l5-4v14l-5-4H3zm13 1l5 5m0-5l-5 5',
-  productivity: 'M5 5h14v15H5zM8 5V3h8v2M8 10h8m-8 4h8',
-  system: 'M3 4h18v13H3zm5 16h8m-4-3v3',
-  pin: 'M9 3h6l-1 7 4 4H6l4-4zm3 11v7',
-  close: 'M6 6l12 12M18 6L6 18',
-  play: 'M8 5l12 7-12 7z',
-  pause: 'M9 5v14m6-14v14',
-  previous: 'M5 6v12m14-12L8 12l11 6z',
-  next: 'M19 6v12M5 6l11 6-11 6z',
-  repeat: 'M20 7H7a3 3 0 00-3 3m13-6l3 3-3 3M4 17h13a3 3 0 003-3M7 14l-3 3 3 3',
-  shuffle: 'M4 6h3c4 0 6 12 10 12h3m-3-3l3 3-3 3M4 18h3c1 0 2-1 3-3m4-6c1-2 2-3 3-3h3m-3-3l3 3-3 3',
-  shelf: 'M4 4h16l2 10v6H2v-6zm-2 10h6l2 2h4l2-2h6',
-  settings: 'M12 9a3 3 0 100 6 3 3 0 000-6zM8 4l1 2h6l1-2 4 3-1 2 1 2h2v4h-2l-1 2 1 2-4 2-1-2H9l-1 2-4-2 1-2-1-2H2v-4h2l1-2-1-2z',
-  bluetooth: 'M7 7l10 10-5 4V3l5 4L7 17',
-  region: 'M8 3H3v5m13-5h5v5m0 8v5h-5m-8 0H3v-5',
-  screenshot: 'M3 6h5l2-2h4l2 2h5v14H3zm9 4a3 3 0 100 6 3 3 0 000-6z',
-  record: 'M12 3a9 9 0 100 18 9 9 0 000-18zm0 5a4 4 0 100 8 4 4 0 000-8z',
-  colour: 'M5 19l2-6 9-9a2 2 0 013 3l-9 9zm7-11l4 4',
-};
-
 function icon(name: string) {
-  const ns = 'http://www.w3.org/2000/svg';
-  const svg = document.createElementNS(ns, 'svg');
+  const svg = createPlayerIcon(name);
   svg.classList.add('svg-icon');
-  svg.setAttribute('viewBox', '0 0 24 24');
-  svg.setAttribute('aria-hidden', 'true');
-  const path = document.createElementNS(ns, 'path');
-  path.setAttribute('d', icons[name]);
-  path.setAttribute('fill', 'none');
-  path.setAttribute('stroke', 'currentColor');
-  path.setAttribute('stroke-width', '1.65');
-  path.setAttribute('stroke-linecap', 'round');
-  path.setAttribute('stroke-linejoin', 'round');
-  svg.append(path);
+  svg.dataset.icon = name;
   return svg;
 }
 
@@ -53,10 +24,11 @@ function element<K extends keyof HTMLElementTagNameMap>(tag: K, className = '', 
 function button(label: string, click: () => void, glyph?: string, compact = false) {
   const node = element('button');
   node.type = 'button';
+  node.className = 'glass-btn';
   if (glyph) node.append(icon(glyph));
   if (!compact) node.append(element('span', '', label));
   node.ariaLabel = label;
-  node.title = label;
+  if (compact) node.dataset.tooltip = label;
   node.onclick = click;
   return node;
 }
@@ -67,6 +39,45 @@ const content = document.querySelector<HTMLElement>('#island-content')!;
 const status = document.querySelector<HTMLElement>('#island-status')!;
 const pin = document.querySelector<HTMLButtonElement>('#pin')!;
 const dismiss = document.querySelector<HTMLButtonElement>('#dismiss')!;
+const tooltip = document.querySelector<HTMLElement>('#island-tooltip')!;
+let tooltipTarget: HTMLElement | undefined;
+let tooltipTimer = 0;
+
+function hideTooltip() {
+  clearTimeout(tooltipTimer);
+  tooltipTarget = undefined;
+  tooltip.hidden = true;
+}
+
+function showTooltip(target: EventTarget | null) {
+  const control = target instanceof Element ? target.closest<HTMLElement>('[data-tooltip]') : null;
+  if (control === tooltipTarget) return;
+  hideTooltip();
+  if (!control?.dataset.tooltip) return;
+  tooltipTarget = control;
+  tooltipTimer = window.setTimeout(() => {
+    if (!control.isConnected || !control.dataset.tooltip) return;
+    tooltip.textContent = control.dataset.tooltip;
+    tooltip.hidden = false;
+    const bounds = shell.getBoundingClientRect();
+    const anchor = control.getBoundingClientRect();
+    const width = tooltip.offsetWidth;
+    const height = tooltip.offsetHeight;
+    const below = anchor.bottom - bounds.top + 7;
+    const x = (anchor.left + anchor.right) / 2 - bounds.left - width / 2;
+    tooltip.style.left = `${Math.max(8, Math.min(bounds.width - width - 8, x))}px`;
+    tooltip.style.top = `${below + height + 8 <= bounds.height ? below : Math.max(8, anchor.top - bounds.top - height - 7)}px`;
+  }, 450);
+}
+
+shell.addEventListener('pointerover', (event) => showTooltip(event.target));
+shell.addEventListener('pointerleave', hideTooltip);
+shell.addEventListener('pointerdown', hideTooltip);
+shell.addEventListener('focusin', (event) => {
+  if (event.target instanceof Element && event.target.matches(':focus-visible')) showTooltip(event.target);
+});
+shell.addEventListener('focusout', hideTooltip);
+content.addEventListener('scroll', hideTooltip, { passive: true });
 const channel = new BroadcastChannel('refract-island-v1');
 let musicSubscribed = false;
 let draggingControl = false;
@@ -89,7 +100,16 @@ let section: IslandSection = 'home';
 let visible = false;
 let pinned = false;
 let statusTimer = 0;
-let music: MusicSnapshot = { title: '', artist: '', time: 0, duration: 0, playing: false, lyrics: [], shuffle: false, repeat: false };
+let music: MusicSnapshot = {
+  title: '', artist: '', time: 0, duration: 0, playing: false, lyrics: [],
+  lyricStyle: 'classic', lyricOffset: 0, shuffle: false, repeat: false,
+};
+let spectrumSamples: Uint8Array | null = null;
+const neutralVisualizer = { red: 240, green: 243, blue: 250 };
+let visualizerColor: VisualizerColor = neutralVisualizer;
+let albumTint = '';
+const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
+let snapshotTime = 0;
 let updateMusic: (() => void) | undefined;
 let refreshTimer = 0;
 let cleanupView: (() => void) | undefined;
@@ -127,19 +147,79 @@ function send(name: string, value?: number) {
 
 function applySettings() {
   const style = document.documentElement.style;
-  style.setProperty('--accent', /^#[0-9a-f]{6}$/i.test(settings.accent) ? settings.accent : islandDefaults.accent);
-  style.setProperty('--radius', `${settings.radius}px`);
+  style.setProperty('--idle-accent', /^#[0-9a-f]{6}$/i.test(settings.accent) ? settings.accent : islandDefaults.accent);
+  updateNotch();
   style.setProperty('--motion', `${settings.animation}ms`);
-  style.setProperty('--opacity', String(settings.opacity / 100));
+  const opacity = Number(settings.opacity);
+  style.setProperty('--island-opacity', String(Number.isFinite(opacity) ? Math.max(0, Math.min(100, opacity)) / 100 : 1));
   if (settings.disabled.includes(section)) section = 'home';
   if (visible) render();
+}
+
+let notchKey = '';
+function updateNotch() {
+  const { width, height } = shell.getBoundingClientRect();
+  if (!width || !height) return;
+  const radius = Math.max(0, Math.min(48, Number(settings.radius) || 0));
+  const dpr = window.devicePixelRatio || 1;
+  const key = [width, height, radius, dpr].join(':');
+  if (key === notchKey) return;
+  notchKey = key;
+  // Use the same proportions as the Windows input region.
+  const shoulder = Math.min(radius * .75, width / 8);
+  const bottom = Math.min(radius * 1.8, width / 2 - shoulder, height - shoulder);
+  const matte = radius ? createNotchMask(width, height, dpr, shoulder, bottom) : undefined;
+  if (matte) shell.style.maskImage = `url("${matte}")`;
+  else shell.style.removeProperty('mask-image');
+  shell.style.setProperty('--shoulder', `${shoulder}px`);
+  shell.style.setProperty('--bottom-curve', `${bottom}px`);
+}
+
+const notchObserver = new ResizeObserver(updateNotch);
+notchObserver.observe(shell);
+
+const themeKeys = ['glass-player-ui-transparency', 'glass-player-ui-blur', 'glass-player-background-transparency', 'glass-player-background-blur'];
+function applyPlayerTheme() {
+  const [uiTransparency, uiBlur, backgroundTransparency, backgroundBlur] = themeKeys;
+  const read = (key: string, fallback: number, max: number) => {
+    const value = Number(localStorage.getItem(key) ?? fallback);
+    return Number.isFinite(value) ? Math.max(0, Math.min(max, value)) : fallback;
+  };
+  const uiOpacity = (100 - read(uiTransparency, 88, 100)) / 12;
+  const backgroundVisibility = 1 - read(backgroundTransparency, 0, 100) / 100;
+  const style = document.documentElement.style;
+  style.setProperty('--ui-blur', `${read(uiBlur, 24, 48) * Math.min(1, uiOpacity)}px`);
+  style.setProperty('--background-blur', `${read(backgroundBlur, 24, 48) * Math.min(1, backgroundVisibility * 100 / 12)}px`);
+  style.setProperty('--player-background-visibility', String(backgroundVisibility));
+  style.setProperty('--ui-panel-alpha', String(Math.min(1, .04 * uiOpacity)));
+  style.setProperty('--ui-card-alpha', String(Math.min(1, .075 * uiOpacity)));
+  style.setProperty('--ui-control-alpha', String(Math.min(1, .09 * uiOpacity)));
+  style.setProperty('--ui-primary-alpha', String(Math.min(1, .2 * uiOpacity)));
+}
+
+function applyArtworkTint(value: string) {
+  albumTint = value;
+  const hasTint = /^\d{1,3} \d{1,3} \d{1,3}$/.test(value);
+  shell.toggleAttribute('data-album-accent', hasTint);
+  if (!hasTint) {
+    shell.style.removeProperty('--album-accent');
+    shell.style.removeProperty('--album-glow');
+    visualizerColor = neutralVisualizer;
+    return;
+  }
+  const [red, green, blue] = value.split(' ').map(Number);
+  visualizerColor = artworkAccent(red, green, blue);
+  const accent = visualizerColor;
+  shell.style.setProperty('--album-accent', `rgb(${accent.red} ${accent.green} ${accent.blue})`);
+  const glowEnabled = localStorage.getItem('glass-player-ambient-artwork-glow') !== 'false';
+  if (glowEnabled) shell.style.setProperty('--album-glow', artworkGlow(red, green, blue));
+  else shell.style.removeProperty('--album-glow');
 }
 
 function updatePin(active: boolean) {
   pinned = active;
   pin.ariaPressed = String(active);
-  pin.title = active ? 'Unpin Island' : 'Pin Island';
-  pin.ariaLabel = pin.title;
+  pin.ariaLabel = pin.dataset.tooltip = active ? 'Unpin Island' : 'Pin Island';
 }
 
 pin.append(icon('pin'));
@@ -149,7 +229,9 @@ dismiss.onclick = () => { void interact('dismiss').catch(info); };
 
 function phase(value: string) {
   shell.dataset.phase = value;
+  if (value !== 'shown') hideTooltip();
   if (value === 'shown' && !visible) {
+    updateNotch();
     visible = true;
     render();
     channel.postMessage({ type: 'request-tint' } satisfies IslandMessage);
@@ -165,7 +247,10 @@ function phase(value: string) {
     window.clearTimeout(statusTimer);
     status.hidden = true;
     content.replaceChildren();
-    shell.style.removeProperty('--album-tint');
+    applyArtworkTint('');
+    shell.style.removeProperty('--album-cover');
+    shell.classList.remove('has-album-cover');
+    spectrumSamples = null;
     syncMusic();
     draggingControl = externalControl = false;
     updatePin(false);
@@ -181,48 +266,88 @@ function musicCard(expanded = false) {
   const node = element('section', `card music-card${expanded ? ' expanded' : ''}`);
   node.ariaLabel = 'Music';
   const track = element('div', 'track');
-  const art = element('div', 'artwork');
+  const art = element('div', 'artwork artwork-placeholder');
+  const artWrap = element('div', 'artwork-visualizer-wrap');
+  artWrap.append(art);
   const image = element('img');
   image.alt = '';
   image.hidden = true;
   image.onerror = () => { image.hidden = true; };
   art.append(icon('music'), image);
-  const title = element('div', 'track-title');
+  const title = element('h2', 'track-title');
   const artist = element('p', 'track-artist');
   const meta = element('div', 'metadata');
-  const details = element('div');
+  const details = element('div', 'track-info');
   details.append(title, artist);
-  meta.append(art, details);
+  meta.append(artWrap, details);
   const seek = element('input');
   seek.type = 'range';
   seek.min = '0';
   seek.max = '100';
   seek.step = '0.1';
   seek.ariaLabel = 'Playback position';
-  seek.oninput = () => send('seek', seek.valueAsNumber);
+  seek.className = 'seek-slider';
+  const seekControl = element('div', 'seek-control');
+  seekControl.innerHTML = `<svg class="seek-waveform" viewBox="0 0 1000 48" preserveAspectRatio="none" aria-hidden="true">
+              <path class="seek-wave-base" d="M0 24 Q20 13 40 24 T80 24 T120 24 T160 24 T200 24 T240 24 T280 24 T320 24 T360 24 T400 24 T440 24 T480 24 T520 24 T560 24 T600 24 T640 24 T680 24 T720 24 T760 24 T800 24 T840 24 T880 24 T920 24 T960 24 T1000 24" />
+              <path class="seek-wave-progress" d="M0 24 Q20 13 40 24 T80 24 T120 24 T160 24 T200 24 T240 24 T280 24 T320 24 T360 24 T400 24 T440 24 T480 24 T520 24 T560 24 T600 24 T640 24 T680 24 T720 24 T760 24 T800 24 T840 24 T880 24 T920 24 T960 24 T1000 24" />
+            </svg><span class="seek-wave-dot" aria-hidden="true"></span>`;
+  seekControl.append(seek);
+  const seekVisual = bindSeekVisual(seekControl);
+  seek.oninput = () => {
+    seekVisual.update(seek.valueAsNumber);
+    send('seek', seek.valueAsNumber);
+  };
   const timing = element('div', 'time');
   const elapsed = element('span');
   const duration = element('span');
   timing.append(elapsed, duration);
   const timeline = element('div');
-  timeline.append(seek, timing);
+  timeline.append(seekControl, timing);
   const controls = element('div', 'controls');
   const shuffle = button('Shuffle', () => send('shuffle'), 'shuffle', true);
-  const play = button('Play', () => send('play'), 'play', true);
-  play.dataset.play = 'play';
+  const transport = (label: string, command: 'previous' | 'play' | 'next') => {
+    const control = button(label, () => send(command), undefined, true);
+    control.classList.add('transport-button');
+    control.append(icon(command));
+    return control;
+  };
+  const play = transport('Play', 'play');
+  play.classList.add('transport-play', 'primary');
   const repeat = button('Repeat track', () => send('repeat'), 'repeat', true);
-  controls.append(shuffle, button('Previous track', () => send('previous'), 'previous', true), play,
-    button('Next track', () => send('next'), 'next', true), repeat);
+  controls.append(shuffle, transport('Previous track', 'previous'), play, transport('Next track', 'next'), repeat);
   track.append(meta, timeline, controls);
-  const lyric = element('div', 'lyrics');
+  const lyric = element('div', 'lyrics lyrics-screen');
   lyric.ariaLabel = 'Synchronised lyrics';
-  const lines = [element('p', 'current'), element('p'), element('p')];
-  lyric.append(...lines);
-  const spectrum = element('canvas', 'visualizer');
-  spectrum.width = 240;
-  spectrum.height = 24;
-  if (settings.visualizer) track.append(spectrum);
-  const ctx = settings.visualizer ? spectrum.getContext('2d') : undefined;
+  const emptyLyrics = element('p', 'quiet', 'No synced lyrics');
+  const lyricList = element('div', 'lyrics-word-list');
+  lyric.append(lyricList, emptyLyrics);
+  let renderedWords: MusicSnapshot['lyrics'];
+  let lyricLines: HTMLElement[] = [];
+  let lyrics = createLyricRenderer([], [], []);
+  const spectrum = element('canvas', 'artwork-visualizer');
+  spectrum.ariaHidden = 'true';
+  if (settings.visualizer) artWrap.prepend(spectrum);
+  const drawVisualizer = settings.visualizer ? createArtworkVisualizer(spectrum, art) : undefined;
+  let frame = 0;
+  let lyricPositioned = false;
+  const drawFrame = (now: number) => {
+    frame = 0;
+    const elapsed = music.playing ? (now - snapshotTime) / 1000 : 0;
+    const playback = music.time + elapsed;
+    const { activeLine, lineChanged } = lyrics.update(playback - music.lyricOffset, music.lyricStyle, reducedMotion.matches);
+    if (lineChanged && lyricLines.length) {
+      scrollToLyric(lyricList, lyricLines[activeLine], lyricPositioned && !reducedMotion.matches);
+      lyricPositioned = true;
+    }
+    if (!seek.matches(':active')) seekVisual.update(music.duration ? playback * 100 / music.duration : 0);
+    drawVisualizer?.(music.playing ? spectrumSamples : null, visualizerColor, !music.playing);
+    if (music.playing) frame = requestAnimationFrame(drawFrame);
+  };
+  cleanupView = () => {
+    cancelAnimationFrame(frame);
+    seekVisual.dispose();
+  };
   node.append(track, lyric);
   updateMusic = () => {
     title.textContent = music.title || 'No track selected';
@@ -238,22 +363,25 @@ function musicCard(expanded = false) {
     elapsed.textContent = remaining(music.time);
     duration.textContent = remaining(music.duration);
     const playState = music.playing ? 'Pause' : 'Play';
-    if (play.title !== playState) play.replaceChildren(icon(music.playing ? 'pause' : 'play'));
-    play.title = play.ariaLabel = playState;
+    if (play.ariaLabel !== playState) play.replaceChildren(icon(music.playing ? 'pause' : 'play'));
+    play.dataset.tooltip = play.ariaLabel = playState;
+    artWrap.classList.toggle('is-playing', music.playing);
     shuffle.ariaPressed = String(music.shuffle);
     repeat.ariaPressed = String(music.repeat);
-    lines.forEach((line, index) => { line.textContent = music.lyrics[index] ?? ''; });
-    if (!music.lyrics.some(Boolean)) lines[0].textContent = 'No synced lyrics';
-    if (ctx) {
-      ctx.clearRect(0, 0, spectrum.width, spectrum.height);
-      ctx.fillStyle = settings.accent;
-      const values = music.levels ?? [];
-      const width = spectrum.width / Math.max(1, values.length);
-      values.forEach((value, index) => {
-        const height = 2 + (music.playing ? Math.min(1, value) * 22 : 0);
-        ctx.fillRect(index * width, 24 - height, Math.max(1, width - 2), height);
-      });
+    if (lyric.dataset.lyricStyle !== music.lyricStyle) lyrics.reset();
+    lyric.dataset.lyricStyle = music.lyricStyle;
+    if (music.lyrics !== renderedWords) {
+      renderedWords = music.lyrics;
+      const words = renderedWords ?? [];
+      const rendered = buildLyricLines(words);
+      lyricLines = rendered.lyricLineElements;
+      lyrics = createLyricRenderer(words, rendered.lyricWordElements, lyricLines);
+      lyricList.replaceChildren(rendered.fragment);
+      lyricList.hidden = !lyricLines.length;
+      emptyLyrics.hidden = !!lyricLines.length;
+      lyricPositioned = false;
     }
+    if (!frame) frame = requestAnimationFrame(drawFrame);
   };
   updateMusic();
   return node;
@@ -270,7 +398,7 @@ function setLevel(input: HTMLInputElement, mute: HTMLButtonElement, value: Level
 }
 
 function volumeControls(label: string, session?: string) {
-  const slider = element('input');
+  const slider = element('input', 'glass-range');
   slider.type = 'range';
   slider.min = '0';
   slider.max = '1';
@@ -323,9 +451,9 @@ function audioCard(expanded = false) {
   const card = element('section', 'card audio-card');
   const master = volumeControls('System');
   const output = button('Windows sound output', () => action('sound'), 'system');
-  output.className = 'outputs';
+  output.classList.add('outputs');
   card.append(master.mute, master.slider, output);
-  const apps = element('section', 'card stack');
+  const apps = element('section', 'card application-mixer');
   const rows = new Map<string, { node: HTMLElement; update: (level: Level) => void }>();
   apps.append(element('h2', '', 'Application volume'));
   const empty = element('p', 'quiet', 'No audio sessions on the default device.');
@@ -335,7 +463,7 @@ function audioCard(expanded = false) {
     if (!card.isConnected) return;
     master.update(state);
     output.lastElementChild!.textContent = state.output;
-    output.title = `Choose sound output in Windows · ${state.output}`;
+    output.dataset.tooltip = `Choose sound output in Windows · ${state.output}`;
     empty.hidden = state.sessions.length > 0;
     for (const [id, row] of rows) {
       if (state.sessions.some((session) => session.id === id)) continue;
@@ -347,7 +475,10 @@ function audioCard(expanded = false) {
       if (!row) {
         const controls = volumeControls(session.name, session.id);
         const node = element('div', 'mixer-row');
-        node.append(element('span', '', session.name), controls.slider, controls.mute);
+        const name = element('span', 'mixer-name', session.name);
+        name.dataset.tooltip = session.name;
+        controls.mute.classList.add('mixer-mute');
+        node.append(name, controls.slider, controls.mute);
         row = { node, update: controls.update };
         rows.set(session.id, row);
         apps.append(node);
@@ -378,7 +509,7 @@ function fileShelf() {
     const item = element('div', 'file');
     const open = button(basename(path), () => action('open', { text: path }));
     open.firstElementChild?.classList.add('file-name');
-    open.title = path;
+    open.dataset.tooltip = path;
     item.append(open, button(`Remove ${basename(path)}`, () => updateShelf(shelf.filter((_, itemIndex) => itemIndex !== index)), 'close', true));
     node.append(item);
   });
@@ -406,6 +537,8 @@ function applicationItem(app: DesktopApp, pinnedItem = false) {
     if (app.window) action('switch', { id: app.window });
     else if (app.path) action('open', { text: app.path });
   }, 'applications');
+  launch.classList.add('app-launch');
+  launch.dataset.tooltip = app.name;
   launch.lastElementChild?.classList.add('app-label');
   node.append(launch);
   const path = app.path;
@@ -417,7 +550,11 @@ function applicationItem(app: DesktopApp, pinnedItem = false) {
       saveShortcuts();
       render();
     };
-    if (pinnedItem || !shortcuts.includes(path)) node.append(button(pinnedItem ? `Unpin ${app.name}` : `Pin ${app.name}`, changePin, pinnedItem ? 'close' : 'pin', true));
+    if (pinnedItem || !shortcuts.includes(path)) {
+      const pinAction = button(pinnedItem ? `Unpin ${app.name}` : `Pin ${app.name}`, changePin, pinnedItem ? 'close' : 'pin', true);
+      pinAction.classList.add('app-pin');
+      node.append(pinAction);
+    }
   }
   if (pinnedItem && path) {
     node.draggable = true;
@@ -449,8 +586,9 @@ function applicationItem(app: DesktopApp, pinnedItem = false) {
 function saveShortcuts() { localStorage.setItem(pathsKey, JSON.stringify(shortcuts)); }
 
 function searchApplications() {
-  const card = element('section', 'card stack');
-  const input = element('input', 'search');
+  const card = element('section', 'app-search-panel stack');
+  const input = element('input', 'search glass-input');
+  const field = element('div', 'app-search');
   input.type = 'search';
   input.placeholder = 'Search Start menu shortcuts';
   input.ariaLabel = 'Search applications';
@@ -471,7 +609,8 @@ function searchApplications() {
     }, 190);
   });
   cleanupView = () => { window.clearTimeout(timer); };
-  card.append(input, results);
+  field.append(icon('search'), input);
+  card.append(field, results);
   return card;
 }
 
@@ -481,7 +620,10 @@ function applications() {
   const items = element('div', 'app-items');
   pins.append(element('h2', '', 'Pinned applications'), items);
   items.append(...shortcuts.map((path) => applicationItem({ name: basename(path).replace(/\.(lnk|exe)$/i, ''), path, window: null }, true)));
-  if (!shortcuts.length) items.append(element('p', 'quiet', 'Drop an app shortcut or pin an application below.'));
+  if (!shortcuts.length) {
+    pins.classList.add('pins-empty');
+    items.append(element('p', 'quiet', 'Drop or pin app shortcuts here.'));
+  }
   const running = element('section', 'card stack');
   const windows = element('div', 'app-items');
   running.append(element('h2', '', 'Running applications'), windows);
@@ -492,7 +634,9 @@ function applications() {
       if (!apps.length) windows.append(element('p', 'quiet', 'No application windows.'));
     }).catch(info);
   };
-  running.firstElementChild?.append(' ', button('Refresh', update));
+  const runningHeader = element('div', 'app-section-heading');
+  runningHeader.append(running.firstElementChild!, button('Refresh', update));
+  running.prepend(runningHeader);
   wrapper.append(pins, searchApplications(), running);
   update();
   return wrapper;
@@ -512,8 +656,9 @@ function quickActions() {
   ];
   return entries.map(([label, id, glyph]) => {
     const item = button(label, () => action(id), glyph);
-    if (id === 'record') item.title = 'Start or stop Xbox Game Bar recording for the active app (Win + Alt + R)';
-    if (id === 'screenshot') item.title = 'Save a desktop screenshot to Windows Pictures';
+    item.classList.add('quick-action');
+    if (id === 'record') item.dataset.tooltip = 'Start or stop Xbox Game Bar recording for the active app (Win + Alt + R)';
+    if (id === 'screenshot') item.dataset.tooltip = 'Save a desktop screenshot to Windows Pictures';
     return item;
   });
 }
@@ -634,24 +779,40 @@ function home() {
 }
 
 function render() {
+  hideTooltip();
   viewGeneration++;
   cleanupView?.();
   cleanupView = undefined;
   updateMusic = undefined;
   window.clearInterval(refreshTimer);
-  nav.replaceChildren(...settings.sections.filter((name) => !settings.disabled.includes(name)).map((name) => {
-    const tab = button(sectionNames[name], () => {
-      if (section === name) return;
-      section = name;
-      render();
-    }, name);
-    if (name === section) tab.setAttribute('aria-current', 'page');
-    return tab;
-  }));
+  const modules = settings.sections.filter((name) => !settings.disabled.includes(name));
+  const previousModules = Array.from(nav.children, (tab) => (tab as HTMLElement).dataset.section);
+  if (modules.join() !== previousModules.join()) {
+    nav.replaceChildren(...modules.map((name) => {
+      const tab = button(sectionNames[name], () => {
+        if (section === name) return;
+        section = name;
+        render();
+      }, name);
+      tab.className = 'source-option';
+      tab.dataset.section = name;
+      tab.dataset.tooltip = sectionNames[name];
+      return tab;
+    }));
+  }
+  nav.style.setProperty('--segment-count', String(modules.length));
+  nav.style.setProperty('--segment-index', String(modules.indexOf(section)));
+  for (const tab of nav.children) {
+    const active = (tab as HTMLElement).dataset.section === section;
+    tab.classList.toggle('is-active', active);
+    if (active) tab.setAttribute('aria-current', 'page');
+    else tab.removeAttribute('aria-current');
+  }
   const build = {
     home, applications, music: () => musicCard(true), audio: () => audioCard(true), productivity, system,
   };
   content.replaceChildren(build[section]());
+  content.dataset.section = section;
   syncMusic();
   content.scrollTop = 0;
 }
@@ -659,15 +820,25 @@ function render() {
 channel.onmessage = ({ data }: MessageEvent<IslandMessage>) => {
   if (data.type === 'request' && musicSubscribed) channel.postMessage({ type: 'subscribe' } satisfies IslandMessage);
   if (data.type === 'tint' && visible) {
-    if (/^\d{1,3} \d{1,3} \d{1,3}$/.test(data.value)) shell.style.setProperty('--album-tint', `rgb(${data.value})`);
-    else shell.style.removeProperty('--album-tint');
+    applyArtworkTint(data.value);
+    if (data.artwork !== undefined) {
+      shell.classList.toggle('has-album-cover', !!data.artwork);
+      if (data.artwork) shell.style.setProperty('--album-cover', `url(${JSON.stringify(data.artwork)})`);
+      else shell.style.removeProperty('--album-cover');
+    }
+    if (!music.playing) updateMusic?.();
   }
+  if (data.type === 'spectrum' && musicSubscribed) spectrumSamples = data.samples;
   if (data.type !== 'snapshot' || !musicSubscribed) return;
-  music = { ...data.snapshot, artwork: data.snapshot.artwork ?? music.artwork };
+  music = { ...data.snapshot, artwork: data.snapshot.artwork ?? music.artwork, lyrics: data.snapshot.lyrics ?? music.lyrics };
+  snapshotTime = performance.now();
+  if (!music.playing) spectrumSamples = null;
   updateMusic?.();
 };
 
 window.addEventListener('storage', (event) => {
+  if (event.key && themeKeys.includes(event.key)) applyPlayerTheme();
+  if (event.key === 'glass-player-ambient-artwork-glow') applyArtworkTint(albumTint);
   if (event.key !== islandKey) return;
   settings = readIsland(event.newValue);
   applySettings();
@@ -701,6 +872,7 @@ window.addEventListener('blur', () => {
   draggingControl = false;
   syncInteraction();
 });
+applyPlayerTheme();
 applySettings();
 window.addEventListener('refract-island-phase', (event) => phase((event as CustomEvent<string>).detail));
 type FileDrop =
@@ -737,5 +909,6 @@ if (visible && shelf.length) render();
 if (shown) requestAnimationFrame(() => phase('shown'));
 window.addEventListener('pagehide', () => {
   phase('hidden');
+  notchObserver.disconnect();
   channel.close();
 }, { once: true });

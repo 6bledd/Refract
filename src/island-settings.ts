@@ -5,9 +5,9 @@ export function setupIslandSettings(
   read: (key: string, fallback: string) => string,
   store: (key: string, value: string) => void,
   audio: HTMLAudioElement | null,
-  snapshot: (includeArtwork: boolean, visualizer: boolean) => MusicSnapshot,
+  snapshot: (includeArtwork: boolean, includeLyrics: boolean) => MusicSnapshot,
   control: (name: string, value?: number) => void,
-  musicCard: HTMLElement | null,
+  sampleSpectrum: () => Uint8Array | null,
 ) {
   const panel = document.querySelector<HTMLElement>('#settings-island');
   if (!panel) return;
@@ -16,7 +16,9 @@ export function setupIslandSettings(
   let subscriptions: AbortController | undefined;
   let subscribed = false;
   let artworkDirty = true;
+  let lyricsDirty = true;
   let artworkObserver: MutationObserver | undefined;
+  let spectrumTimer = 0;
   let applyQueue = Promise.resolve();
   const form = panel.querySelector<HTMLFormElement>('form')!;
   const order = panel.querySelector<HTMLElement>('.island-module-order')!;
@@ -26,12 +28,29 @@ export function setupIslandSettings(
 
   function publish() {
     if (!subscribed) return;
-    channel?.postMessage({ type: 'snapshot', snapshot: snapshot(artworkDirty, settings.visualizer) } satisfies IslandMessage);
-    artworkDirty = false;
+    channel?.postMessage({ type: 'snapshot', snapshot: snapshot(artworkDirty, lyricsDirty) } satisfies IslandMessage);
+    artworkDirty = lyricsDirty = false;
   }
 
-  function publishTint() {
-    channel?.postMessage({ type: 'tint', value: audio?.dataset.coverTint ?? '' } satisfies IslandMessage);
+  function publishTint(includeArtwork = false) {
+    const playing = audio && !audio.paused;
+    channel?.postMessage({
+      type: 'tint',
+      value: playing ? audio.dataset.coverTint ?? '' : '',
+      artwork: includeArtwork ? (playing ? audio.dataset.cover ?? '' : '') : undefined,
+    } satisfies IslandMessage);
+  }
+
+  function syncSpectrum() {
+    const active = subscribed && settings.visualizer && audio && !audio.paused;
+    if (active && !spectrumTimer) {
+      spectrumTimer = window.setInterval(() => {
+        channel?.postMessage({ type: 'spectrum', samples: sampleSpectrum() } satisfies IslandMessage);
+      }, 32);
+    } else if (!active && spectrumTimer) {
+      window.clearInterval(spectrumTimer);
+      spectrumTimer = 0;
+    }
   }
 
   function disconnect() {
@@ -40,6 +59,7 @@ export function setupIslandSettings(
     subscriptions?.abort();
     artworkObserver?.disconnect();
     subscribed = false;
+    syncSpectrum();
   }
 
   function connect() {
@@ -49,32 +69,46 @@ export function setupIslandSettings(
     channel.onmessage = ({ data }: MessageEvent<IslandMessage>) => {
       if (data.type === 'subscribe' || data.type === 'request') {
         subscribed = true;
-        artworkDirty = true;
+        artworkDirty = lyricsDirty = true;
         publish();
+        syncSpectrum();
       } else if (data.type === 'unsubscribe') {
         subscribed = false;
+        syncSpectrum();
       } else if (data.type === 'request-tint') {
-        publishTint();
+        publishTint(true);
       } else if (data.type === 'command' && subscribed) {
         control(data.name, data.value);
         publish();
       }
     };
-    for (const event of ['timeupdate', 'playing', 'pause', 'loadedmetadata', 'emptied', 'seeked', 'refract-lyrics-change']) {
+    for (const event of ['timeupdate', 'loadedmetadata', 'seeked']) {
       audio?.addEventListener(event, publish, { signal: subscriptions.signal });
     }
-    if (musicCard) {
+    audio?.addEventListener('refract-lyrics-change', () => {
+      lyricsDirty = true;
+      publish();
+    }, { signal: subscriptions.signal });
+    for (const event of ['playing', 'pause', 'ended', 'emptied']) {
+      audio?.addEventListener(event, () => {
+        publish();
+        publishTint(true);
+        syncSpectrum();
+      }, { signal: subscriptions.signal });
+    }
+    if (audio) {
       artworkObserver = new MutationObserver((changes) => {
-        if (changes.some(({ attributeName }) => attributeName === 'data-cover')) {
+        const coverChanged = changes.some(({ attributeName }) => attributeName === 'data-cover');
+        if (coverChanged) {
           artworkDirty = true;
           publish();
         }
-        if (changes.some(({ attributeName }) => attributeName === 'data-cover-tint')) publishTint();
+        if (coverChanged || changes.some(({ attributeName }) => attributeName === 'data-cover-tint')) publishTint(coverChanged);
       });
-      artworkObserver.observe(musicCard, { attributes: true, attributeFilter: ['data-cover', 'data-cover-tint'] });
+      artworkObserver.observe(audio, { attributes: true, attributeFilter: ['data-cover', 'data-cover-tint'] });
     }
     channel.postMessage({ type: 'request' } satisfies IslandMessage);
-    publishTint();
+    publishTint(true);
   }
 
   function apply(persist: boolean) {
@@ -87,6 +121,7 @@ export function setupIslandSettings(
           disconnect();
           if (persist) control('resetIsland');
         }
+        syncSpectrum();
         if (next.enabled || persist) await invoke('island_configure', { config: { ...next, clipboard: next.clipboard && !next.disabled.includes('productivity') } });
         status.textContent = '';
       } catch (error) {
