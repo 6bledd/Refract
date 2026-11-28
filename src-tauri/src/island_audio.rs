@@ -23,6 +23,7 @@ pub struct Mixer {
 struct Session {
     id: String,
     name: String,
+    path: Option<String>,
     volume: f32,
     muted: bool,
 }
@@ -71,10 +72,14 @@ fn sessions(endpoint: &IMMDevice) -> Result<Vec<(Session, ISimpleAudioVolume)>> 
                     .GetDisplayName()
                     .map(owned_string)
                     .unwrap_or_default();
+                let path = (pid != 0).then(|| super::island_desktop::process_path(pid)).flatten();
+                let native_name = path.as_deref().and_then(super::island_desktop::friendly_executable_name);
                 let name = if pid == 0 {
                     "System sounds".into()
+                } else if let Some(name) = native_name {
+                    name
                 } else if display.is_empty() || display.starts_with('@') {
-                    super::island_desktop::process_path(pid)
+                    path.as_deref()
                         .and_then(|path| {
                             std::path::Path::new(&path)
                                 .file_stem()
@@ -88,6 +93,7 @@ fn sessions(endpoint: &IMMDevice) -> Result<Vec<(Session, ISimpleAudioVolume)>> 
                     Session {
                         id: owned_string(info.GetSessionInstanceIdentifier().ok()?),
                         name,
+                        path,
                         volume: volume.GetMasterVolume().ok()?,
                         muted: volume.GetMute().ok()?.as_bool(),
                     },

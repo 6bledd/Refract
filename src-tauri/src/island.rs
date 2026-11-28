@@ -91,7 +91,6 @@ mod platform {
     #[derive(Default)]
     pub struct Island {
         worker: Mutex<Option<Worker>>,
-        shelf: Mutex<Vec<String>>,
         clipboard: Arc<Mutex<std::collections::VecDeque<String>>>,
     }
 
@@ -673,11 +672,6 @@ mod platform {
                 log("window destroyed");
             }
         }
-        if !config.enabled {
-            if let Ok(mut shelf) = state.shelf.lock() {
-                shelf.clear();
-            }
-        }
         if !config.enabled || !config.clipboard {
             if let Ok(mut history) = state.clipboard.lock() {
                 history.clear();
@@ -739,22 +733,6 @@ mod platform {
             items.clear();
         }
         Ok(items.iter().cloned().collect())
-    }
-
-    pub fn shelf(
-        window: &WebviewWindow,
-        paths: Option<Vec<String>>,
-    ) -> Result<Vec<String>, String> {
-        let state = window.state::<Island>();
-        let mut shelf = state.shelf.lock().map_err(|error| error.to_string())?;
-        if let Some(paths) = paths {
-            *shelf = paths
-                .into_iter()
-                .filter(|path| std::path::Path::new(path).is_absolute())
-                .take(40)
-                .collect();
-        }
-        Ok(shelf.clone())
     }
 
     pub fn status(window: &WebviewWindow) -> Result<(bool, bool), String> {
@@ -858,7 +836,6 @@ pub fn island_desktop_action(
     id: Option<isize>,
     volume: Option<f32>,
     mute: Option<bool>,
-    paths: Option<Vec<String>>,
 ) -> Result<serde_json::Value, String> {
     check_island(&window)?;
     #[cfg(windows)]
@@ -869,7 +846,6 @@ pub fn island_desktop_action(
         }
         match action.as_str() {
             "running" => json(desktop::running_apps()),
-            "shelf" => json(platform::shelf(&window, paths)?),
             "system" => json(desktop::system_sample()?),
             "clipboard" | "clearClipboard" => {
                 json(platform::clipboard(&window, action == "clearClipboard")?)
@@ -927,8 +903,9 @@ pub async fn island_search(
 #[tauri::command]
 pub async fn island_icon(
     window: tauri::WebviewWindow,
-    path: String,
-) -> Result<Option<String>, String> {
+    path: Option<String>,
+    id: Option<isize>,
+) -> Result<serde_json::Value, String> {
     check_island(&window)?;
     #[cfg(windows)]
     return tauri::async_runtime::spawn_blocking(move || {
@@ -936,16 +913,16 @@ pub async fn island_icon(
             COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize,
         };
         let initialized = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
-        let result = crate::island_desktop::app_icon(std::path::Path::new(&path));
+        let result = crate::island_desktop::app_identity(path.as_deref(), id);
         if initialized {
             unsafe {
                 CoUninitialize();
             }
         }
-        result
+        serde_json::to_value(result).map_err(|error| error.to_string())
     })
     .await
-    .map_err(|error| error.to_string());
+    .map_err(|error| error.to_string())?;
     #[cfg(not(windows))]
     Err("Refract Island requires Windows".into())
 }

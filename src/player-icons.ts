@@ -24,6 +24,7 @@ const outlineIcons: Record<string, string> = {
   region: 'M8 3H3v5m13-5h5v5m0 8v5h-5m-8 0H3v-5',
   screenshot: 'M3 6h5l2-2h4l2 2h5v14H3zm9 4a3 3 0 100 6 3 3 0 000-6z',
   record: 'M12 3a9 9 0 100 18 9 9 0 000-18zm0 5a4 4 0 100 8 4 4 0 000-8z',
+  stop: 'M6 6h12v12H6z',
   colour: 'M5 19l2-6 9-9a2 2 0 013 3l-9 9zm7-11l4 4',
 };
 

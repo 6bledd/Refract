@@ -146,67 +146,444 @@ pub fn search_apps(query: &str) -> Vec<Application> {
     results
 }
 
-pub fn app_icon(path: &Path) -> Option<String> {
-    use base64::{Engine, engine::general_purpose::STANDARD};
-    if !path.is_absolute() {
-        return None;
-    }
-    let mut file = SHFILEINFOW::default();
+#[derive(Serialize)]
+pub struct AppIdentity {
+    name: Option<String>,
+    pixels: Option<String>,
+}
+
+fn packaged_id(pid: u32) -> Option<String> {
+    use windows_sys::Win32::Storage::Packaging::Appx::GetApplicationUserModelId;
     unsafe {
-        if SHGetFileInfoW(
-            wide(path).as_ptr(),
-            0,
-            &mut file,
-            std::mem::size_of_val(&file) as u32,
-            SHGFI_ICON | SHGFI_SMALLICON,
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if process.is_null() {
+            return None;
+        }
+        let mut len = 0;
+        GetApplicationUserModelId(process, &mut len, null_mut());
+        let mut buffer = vec![0u16; len as usize];
+        let result = if len > 0
+            && len < 4096
+            && GetApplicationUserModelId(process, &mut len, buffer.as_mut_ptr()) == 0
+        {
+            Some(String::from_utf16_lossy(
+                &buffer[..len.saturating_sub(1) as usize],
+            ))
+        } else {
+            None
+        };
+        CloseHandle(process);
+        result
+    }
+}
+
+fn window_app_id(hwnd: HWND) -> Option<String> {
+    unsafe extern "system" fn find_child(hwnd: HWND, context: LPARAM) -> i32 {
+        let mut pid = 0;
+        unsafe {
+            GetWindowThreadProcessId(hwnd, &mut pid);
+        }
+        if let Some(id) = packaged_id(pid) {
+            unsafe {
+                *(context as *mut Option<String>) = Some(id);
+            }
+            return 0;
+        }
+        1
+    }
+    let mut pid = 0;
+    unsafe {
+        GetWindowThreadProcessId(hwnd, &mut pid);
+    }
+    let mut id = packaged_id(pid);
+    if id.is_none() {
+        unsafe {
+            EnumChildWindows(hwnd, Some(find_child), &mut id as *mut _ as LPARAM);
+        }
+    }
+    id
+}
+
+fn executable_name(path: &Path) -> Option<String> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW,
+    };
+    unsafe {
+        let filename = wide(path);
+        let size = GetFileVersionInfoSizeW(filename.as_ptr(), null_mut());
+        if size == 0 || size > 4 * 1024 * 1024 {
+            return None;
+        }
+        let mut bytes = vec![0u8; size as usize];
+        if GetFileVersionInfoW(filename.as_ptr(), 0, size, bytes.as_mut_ptr().cast()) == 0 {
+            return None;
+        }
+        let mut translations = null_mut();
+        let mut length = 0;
+        if VerQueryValueW(
+            bytes.as_ptr().cast(),
+            wide("\\VarFileInfo\\Translation").as_ptr(),
+            &mut translations,
+            &mut length,
         ) == 0
-            || file.hIcon.is_null()
+            || length < 4
         {
             return None;
         }
-        const SIDE: i32 = 24;
+        let languages = std::slice::from_raw_parts(translations.cast::<u16>(), length as usize / 2);
+        for pair in languages.chunks_exact(2) {
+            for property in ["FileDescription", "ProductName"] {
+                let query = wide(format!(
+                    "\\StringFileInfo\\{:04x}{:04x}\\{}",
+                    pair[0], pair[1], property
+                ));
+                let mut value = null_mut();
+                let mut chars = 0;
+                if VerQueryValueW(
+                    bytes.as_ptr().cast(),
+                    query.as_ptr(),
+                    &mut value,
+                    &mut chars,
+                ) != 0
+                    && chars > 1
+                {
+                    let text = String::from_utf16_lossy(std::slice::from_raw_parts(
+                        value.cast::<u16>(),
+                        chars.saturating_sub(1) as usize,
+                    ));
+                    if !text.trim().is_empty() {
+                        return Some(text.trim().to_owned());
+                    }
+                }
+            }
+        }
+        None
+    }
+}
+
+pub fn friendly_executable_name(path: &str) -> Option<String> {
+    use std::sync::{Mutex, OnceLock};
+    static NAMES: OnceLock<Mutex<std::collections::HashMap<String, String>>> = OnceLock::new();
+    let names = NAMES.get_or_init(Default::default);
+    if let Ok(cache) = names.lock() {
+        if let Some(name) = cache.get(path) {
+            return Some(name.clone());
+        }
+    }
+    let name = executable_name(Path::new(path))?;
+    if let Ok(mut cache) = names.lock() {
+        if cache.len() >= 128 {
+            cache.clear();
+        }
+        cache.insert(path.to_owned(), name.clone());
+    }
+    Some(name)
+}
+
+fn shell_item(parsing_name: &str) -> Option<windows::Win32::UI::Shell::IShellItem> {
+    use windows::{Win32::UI::Shell::SHCreateItemFromParsingName, core::PCWSTR};
+    let name = wide(parsing_name);
+    unsafe { SHCreateItemFromParsingName(PCWSTR(name.as_ptr()), None).ok() }
+}
+
+fn shell_name(item: &windows::Win32::UI::Shell::IShellItem) -> Option<String> {
+    use windows::Win32::{System::Com::CoTaskMemFree, UI::Shell::SIGDN_NORMALDISPLAY};
+    unsafe {
+        let name = item.GetDisplayName(SIGDN_NORMALDISPLAY).ok()?;
+        let text = name.to_string().ok();
+        CoTaskMemFree(Some(name.0.cast()));
+        text.filter(|name| !name.trim().is_empty())
+    }
+}
+
+const ICON_SIDE: i32 = 64;
+
+fn icon_pixels(icon: HICON) -> Option<Vec<u8>> {
+    unsafe {
         let dc = CreateCompatibleDC(null_mut());
+        if dc.is_null() {
+            return None;
+        }
         let mut pixels = null_mut();
         let mut info = BITMAPINFO::default();
         info.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
-        info.bmiHeader.biWidth = SIDE;
-        info.bmiHeader.biHeight = SIDE;
+        info.bmiHeader.biWidth = ICON_SIDE;
+        info.bmiHeader.biHeight = -ICON_SIDE;
         info.bmiHeader.biPlanes = 1;
         info.bmiHeader.biBitCount = 32;
         let bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut pixels, null_mut(), 0);
-        let mut icon = None;
-        if !dc.is_null() && !bitmap.is_null() && !pixels.is_null() {
-            let previous = SelectObject(dc, bitmap);
-            let bg = std::slice::from_raw_parts_mut(pixels.cast::<u32>(), (SIDE * SIDE) as usize);
-            bg.fill(0xff23252b);
-            if DrawIconEx(dc, 0, 0, file.hIcon, SIDE, SIDE, 0, null_mut(), DI_NORMAL) != 0 {
-                GdiFlush();
-                let bytes =
-                    std::slice::from_raw_parts(pixels.cast::<u8>(), (SIDE * SIDE * 4) as usize);
-                let mut bmp = Vec::with_capacity(54 + bytes.len());
-                bmp.extend(b"BM");
-                bmp.extend(((bytes.len() + 54) as u32).to_le_bytes());
-                bmp.extend([0; 4]);
-                bmp.extend(54u32.to_le_bytes());
-                bmp.extend(40u32.to_le_bytes());
-                bmp.extend(SIDE.to_le_bytes());
-                bmp.extend(SIDE.to_le_bytes());
-                bmp.extend(1u16.to_le_bytes());
-                bmp.extend(32u16.to_le_bytes());
-                bmp.extend([0; 24]);
-                bmp.extend(bytes);
-                icon = Some(format!("data:image/bmp;base64,{}", STANDARD.encode(bmp)));
+        if bitmap.is_null() || pixels.is_null() {
+            if !bitmap.is_null() {
+                DeleteObject(bitmap);
             }
-            SelectObject(dc, previous);
+            DeleteDC(dc);
+            return None;
         }
-        if !bitmap.is_null() {
-            DeleteObject(bitmap);
+        let old = SelectObject(dc, bitmap);
+        std::ptr::write_bytes(pixels, 0, (ICON_SIDE * ICON_SIDE * 4) as usize);
+        let ok = DrawIconEx(
+            dc,
+            0,
+            0,
+            icon,
+            ICON_SIDE,
+            ICON_SIDE,
+            0,
+            null_mut(),
+            DI_NORMAL,
+        ) != 0;
+        GdiFlush();
+        let data =
+            std::slice::from_raw_parts(pixels.cast::<u8>(), (ICON_SIDE * ICON_SIDE * 4) as usize)
+                .to_vec();
+        SelectObject(dc, old);
+        DeleteObject(bitmap);
+        DeleteDC(dc);
+        (ok && data.chunks_exact(4).any(|pixel| pixel[3] != 0)).then_some(data)
+    }
+}
+
+fn shell_pixels(item: &windows::Win32::UI::Shell::IShellItem) -> Option<Vec<u8>> {
+    use windows::{
+        Win32::{
+            Foundation::SIZE,
+            UI::Shell::{IShellItemImageFactory, SIIGBF_ICONONLY},
+        },
+        core::Interface,
+    };
+    unsafe {
+        let factory: IShellItemImageFactory = item.cast().ok()?;
+        let bitmap = factory
+            .GetImage(
+                SIZE {
+                    cx: ICON_SIDE,
+                    cy: ICON_SIDE,
+                },
+                SIIGBF_ICONONLY,
+            )
+            .ok()?;
+        let handle = bitmap.0 as HBITMAP;
+        let mut dimensions = BITMAP::default();
+        if GetObjectW(
+            handle,
+            std::mem::size_of::<BITMAP>() as i32,
+            (&mut dimensions as *mut BITMAP).cast(),
+        ) == 0
+            || dimensions.bmWidth <= 0
+            || dimensions.bmHeight <= 0
+            || dimensions.bmWidth > 512
+            || dimensions.bmHeight > 512
+        {
+            DeleteObject(handle);
+            return None;
         }
+        let dc = CreateCompatibleDC(null_mut());
+        let mut info = BITMAPINFO::default();
+        info.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+        info.bmiHeader.biWidth = dimensions.bmWidth;
+        info.bmiHeader.biHeight = -dimensions.bmHeight;
+        info.bmiHeader.biPlanes = 1;
+        info.bmiHeader.biBitCount = 32;
+        let mut data = vec![0u8; (dimensions.bmWidth * dimensions.bmHeight * 4) as usize];
+        let copied = !dc.is_null()
+            && GetDIBits(
+                dc,
+                handle,
+                0,
+                dimensions.bmHeight as u32,
+                data.as_mut_ptr().cast(),
+                &mut info,
+                DIB_RGB_COLORS,
+            ) == dimensions.bmHeight;
         if !dc.is_null() {
             DeleteDC(dc);
         }
-        DestroyIcon(file.hIcon);
-        icon
+        DeleteObject(handle);
+        if !copied || !data.chunks_exact(4).any(|pixel| pixel[3] != 0) {
+            return None;
+        }
+        if dimensions.bmWidth == ICON_SIDE && dimensions.bmHeight == ICON_SIDE {
+            return Some(data);
+        }
+        let mut scaled = vec![0u8; (ICON_SIDE * ICON_SIDE * 4) as usize];
+        for y in 0..ICON_SIDE {
+            for x in 0..ICON_SIDE {
+                let target = ((y * ICON_SIDE + x) * 4) as usize;
+                let source_x = ((x as f64 + 0.5) * f64::from(dimensions.bmWidth)
+                    / f64::from(ICON_SIDE) - 0.5).clamp(0.0, f64::from(dimensions.bmWidth - 1));
+                let source_y = ((y as f64 + 0.5) * f64::from(dimensions.bmHeight)
+                    / f64::from(ICON_SIDE) - 0.5).clamp(0.0, f64::from(dimensions.bmHeight - 1));
+                let x0 = source_x as i32;
+                let y0 = source_y as i32;
+                let x1 = (x0 + 1).min(dimensions.bmWidth - 1);
+                let y1 = (y0 + 1).min(dimensions.bmHeight - 1);
+                let x_weight = source_x - f64::from(x0);
+                let y_weight = source_y - f64::from(y0);
+                for channel in 0..4 {
+                    let pixel = |column: i32, row: i32| {
+                        f64::from(data[((row * dimensions.bmWidth + column) * 4) as usize + channel])
+                    };
+                    let upper = pixel(x0, y0) * (1.0 - x_weight) + pixel(x1, y0) * x_weight;
+                    let lower = pixel(x0, y1) * (1.0 - x_weight) + pixel(x1, y1) * x_weight;
+                    scaled[target + channel] = (upper * (1.0 - y_weight) + lower * y_weight).round() as u8;
+                }
+            }
+        }
+        Some(scaled)
+    }
+}
+
+pub fn app_identity(path: Option<&str>, id: Option<isize>) -> AppIdentity {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let hwnd = id.unwrap_or_default() as HWND;
+    let valid_window = !hwnd.is_null() && unsafe { IsWindow(hwnd) } != 0;
+    let app_id = valid_window.then(|| window_app_id(hwnd)).flatten();
+    let app_item = app_id
+        .as_ref()
+        .and_then(|id| shell_item(&format!("shell:AppsFolder\\{id}")));
+    let path_item = path
+        .filter(|path| Path::new(path).is_absolute())
+        .and_then(shell_item);
+    let name = app_item
+        .as_ref()
+        .and_then(shell_name)
+        .or_else(|| {
+            path.filter(|path| !path.to_ascii_lowercase().ends_with(".lnk"))
+                .and_then(|path| executable_name(Path::new(path)))
+        })
+        .or_else(|| path_item.as_ref().and_then(shell_name));
+
+    let mut pixels = None;
+    if valid_window {
+        unsafe {
+            for kind in [ICON_BIG, ICON_SMALL2, ICON_SMALL] {
+                let mut result = 0usize;
+                if SendMessageTimeoutW(
+                    hwnd,
+                    WM_GETICON,
+                    kind as usize,
+                    0,
+                    SMTO_ABORTIFHUNG | SMTO_BLOCK,
+                    100,
+                    &mut result,
+                ) != 0
+                    && result != 0
+                {
+                    pixels = icon_pixels(result as HICON);
+                    if pixels.is_some() {
+                        break;
+                    }
+                }
+            }
+            if pixels.is_none() {
+                for index in [GCLP_HICON, GCLP_HICONSM] {
+                    let icon = GetClassLongPtrW(hwnd, index) as HICON;
+                    if !icon.is_null() {
+                        pixels = icon_pixels(icon);
+                        if pixels.is_some() {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if pixels.is_none() {
+        pixels = app_item.as_ref().and_then(shell_pixels);
+    }
+    if pixels.is_none() {
+        pixels = path_item.as_ref().and_then(shell_pixels);
+    }
+    if pixels.is_none() {
+        if let Some(path) = path.filter(|path| Path::new(path).is_absolute()) {
+            let mut file = SHFILEINFOW::default();
+            unsafe {
+                if SHGetFileInfoW(
+                    wide(path).as_ptr(),
+                    0,
+                    &mut file,
+                    std::mem::size_of_val(&file) as u32,
+                    SHGFI_ICON | SHGFI_LARGEICON,
+                ) != 0
+                    && !file.hIcon.is_null()
+                {
+                    pixels = icon_pixels(file.hIcon);
+                    DestroyIcon(file.hIcon);
+                }
+            }
+        }
+    }
+    // GDI icon pixels are BGRA with premultiplied alpha. Convert to straight RGBA.
+    let pixels = pixels.and_then(|mut data| {
+        if !data.chunks_exact(4).any(|pixel| pixel[3] != 0) {
+            return None;
+        }
+        for pixel in data.chunks_exact_mut(4) {
+            pixel.swap(0, 2);
+            let alpha = u32::from(pixel[3]);
+            if alpha > 0 {
+                for channel in &mut pixel[..3] {
+                    *channel = ((u32::from(*channel) * 255 + alpha / 2) / alpha).min(255) as u8;
+                }
+            }
+        }
+        Some(STANDARD.encode(data))
+    });
+    AppIdentity { name, pixels }
+}
+
+#[cfg(test)]
+mod icon_tests {
+    use super::*;
+    use base64::{Engine, engine::general_purpose::STANDARD};
+
+    #[test]
+    fn window_icon_retains_transparent_pixels() {
+        unsafe {
+            let class = wide("STATIC");
+            let hwnd = CreateWindowExW(
+                0,
+                class.as_ptr(),
+                null(),
+                WS_POPUP,
+                0,
+                0,
+                80,
+                80,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null(),
+            );
+            assert!(!hwnd.is_null());
+            let icon = LoadIconW(null_mut(), IDI_APPLICATION);
+            assert!(!icon.is_null());
+            SendMessageW(hwnd, WM_SETICON, ICON_BIG as usize, icon as isize);
+            let identity = app_identity(None, Some(hwnd as isize));
+            DestroyWindow(hwnd);
+            let pixels = STANDARD
+                .decode(identity.pixels.expect("window icon"))
+                .unwrap();
+            assert_eq!(pixels.len(), (ICON_SIDE * ICON_SIDE * 4) as usize);
+            assert!(pixels.chunks_exact(4).any(|pixel| pixel[3] == 0));
+            assert!(pixels.chunks_exact(4).any(|pixel| pixel[3] > 0));
+        }
+    }
+
+    #[test]
+    fn executable_icon_fallback_uses_shell_image() {
+        use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
+        unsafe {
+            let initialized = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
+            let path = std::env::current_exe().unwrap();
+            let identity = app_identity(path.to_str(), None);
+            if initialized {
+                CoUninitialize();
+            }
+            let pixels = STANDARD.decode(identity.pixels.expect("executable icon")).unwrap();
+            assert_eq!(pixels.len(), (ICON_SIDE * ICON_SIDE * 4) as usize);
+            assert!(pixels.chunks_exact(4).any(|pixel| pixel[3] > 0));
+        }
     }
 }
 
@@ -369,6 +746,8 @@ pub struct SystemSample {
     idle: u64,
     total: u64,
     memory: u32,
+    memory_used: u64,
+    memory_total: u64,
     battery: Option<u8>,
     charging: bool,
     plugged_in: bool,
@@ -398,6 +777,8 @@ pub fn system_sample() -> Result<SystemSample, String> {
         idle: ticks(idle),
         total: ticks(kernel) + ticks(user),
         memory: memory.dwMemoryLoad,
+        memory_used: memory.ullTotalPhys.saturating_sub(memory.ullAvailPhys),
+        memory_total: memory.ullTotalPhys,
         battery: (power_available && power.BatteryLifePercent <= 100)
             .then_some(power.BatteryLifePercent),
         charging: power_available && power.BatteryFlag != 255 && power.BatteryFlag & 8 != 0,

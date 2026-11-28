@@ -92,8 +92,8 @@ function syncMusic() {
 
 function syncInteraction() {
   if (!visible) return;
-  const searching = document.hasFocus() && document.activeElement?.matches('input[type=search]');
-  void interact('control', draggingControl || externalControl || !!searching).catch(console.error);
+  const editing = document.hasFocus() && document.activeElement?.matches('input:is([type=search], [type=text], [type=password], :not([type]))');
+  void interact('control', draggingControl || externalControl || !!editing).catch(console.error);
 }
 let settings = readIsland(localStorage.getItem(islandKey));
 let section: IslandSection = 'home';
@@ -114,7 +114,6 @@ let updateMusic: (() => void) | undefined;
 let refreshTimer = 0;
 let cleanupView: (() => void) | undefined;
 let viewGeneration = 0;
-let shelf: string[] = [];
 const pathsKey = 'glass-player-island-shortcuts';
 let shortcuts: string[] = [];
 try {
@@ -388,7 +387,7 @@ function musicCard(expanded = false) {
 }
 
 type Level = { volume: number; muted: boolean };
-type Session = Level & { id: string; name: string };
+type Session = Level & { id: string; name: string; path: string | null };
 type Mixer = Level & { output: string; sessions: Session[] };
 
 function setLevel(input: HTMLInputElement, mute: HTMLButtonElement, value: Level) {
@@ -454,7 +453,7 @@ function audioCard(expanded = false) {
   output.classList.add('outputs');
   card.append(master.mute, master.slider, output);
   const apps = element('section', 'card application-mixer');
-  const rows = new Map<string, { node: HTMLElement; update: (level: Level) => void }>();
+  const rows = new Map<string, { node: HTMLElement; update: (level: Level) => void; identity: HTMLElement; app: DesktopApp }>();
   apps.append(element('h2', '', 'Application volume'));
   const empty = element('p', 'quiet', 'No audio sessions on the default device.');
   apps.append(empty);
@@ -475,13 +474,20 @@ function audioCard(expanded = false) {
       if (!row) {
         const controls = volumeControls(session.name, session.id);
         const node = element('div', 'mixer-row');
-        const name = element('span', 'mixer-name', session.name);
-        name.dataset.tooltip = session.name;
+        const identity = element('div', 'mixer-identity');
+        identity.append(icon('applications'), element('span', 'mixer-name app-label', session.name));
         controls.mute.classList.add('mixer-mute');
-        node.append(name, controls.slider, controls.mute);
-        row = { node, update: controls.update };
+        node.append(identity, controls.slider, controls.mute);
+        row = { node, update: controls.update, identity, app: { name: session.name, path: session.path, window: null } };
         rows.set(session.id, row);
         apps.append(node);
+        attachIcon(identity, row.app);
+      }
+      if (row.app.name !== session.name || row.app.path !== session.path) {
+        row.app = { name: session.name, path: session.path, window: null };
+        row.identity.querySelector('.app-label')!.textContent = session.name;
+        row.identity.dataset.tooltip = session.name;
+        attachIcon(row.identity, row.app);
       }
       row.update(session);
     }
@@ -494,40 +500,67 @@ function audioCard(expanded = false) {
 
 function basename(path: string) { return path.split(/[\\/]/).pop() ?? path; }
 
-function updateShelf(paths: string[]) {
-  shelf = paths;
-  action('shelf', { paths });
-  render();
-}
-
-function fileShelf() {
-  const node = element('section', 'card shelf');
-  node.ariaLabel = 'Temporary file shelf';
-  node.append(icon('shelf'));
-  if (!shelf.length) node.append(element('span', 'quiet', 'Drop files to keep them within reach'));
-  shelf.forEach((path, index) => {
-    const item = element('div', 'file');
-    const open = button(basename(path), () => action('open', { text: path }));
-    open.firstElementChild?.classList.add('file-name');
-    open.dataset.tooltip = path;
-    item.append(open, button(`Remove ${basename(path)}`, () => updateShelf(shelf.filter((_, itemIndex) => itemIndex !== index)), 'close', true));
-    node.append(item);
-  });
-  if (shelf.length > 1) node.append(button('Clear', () => updateShelf([])));
-  return node;
+function quickNote() {
+  const card = element('section', 'card quick-note');
+  const input = element('input', 'glass-input');
+  input.type = 'text';
+  input.placeholder = 'Paste a link or write a note';
+  input.ariaLabel = 'Links and notes';
+  input.value = localStorage.getItem('refract-island-quick-note') ?? '';
+  input.addEventListener('input', () => localStorage.setItem('refract-island-quick-note', input.value));
+  card.append(input);
+  return card;
 }
 
 type DesktopApp = { name: string; path: string | null; window: number | null };
-const iconCache = new Map<string, Promise<string | null>>();
-function attachIcon(node: HTMLElement, path: string) {
-  if (iconCache.size >= 90) iconCache.clear();
-  if (!iconCache.has(path)) iconCache.set(path, invoke<string | null>('island_icon', { path }).catch(() => null));
-  void iconCache.get(path)?.then((source) => {
-    if (!node.isConnected || !source) return;
-    const image = element('img');
-    image.alt = '';
-    image.src = source;
-    node.firstChild?.replaceWith(image);
+type AppIdentity = { name: string | null; pixels: string | null };
+const iconCache = new Map<string, Promise<{ name: string | null; image: string | null }>>();
+const pendingIcons: (() => void)[] = [];
+let activeIcons = 0;
+async function loadIdentity(app: DesktopApp): Promise<AppIdentity> {
+  if (activeIcons >= 4) await new Promise<void>((resolve) => pendingIcons.push(resolve));
+  activeIcons++;
+  try {
+    return await invoke<AppIdentity>('island_icon', { path: app.path, id: app.window });
+  } finally {
+    activeIcons--;
+    pendingIcons.shift()?.();
+  }
+}
+function attachIcon(node: HTMLElement, app: DesktopApp) {
+  if (!app.path && !app.window) return;
+  const key = app.window ? `window:${app.window}:${app.path ?? ''}` : `path:${app.path}`;
+  let identity = iconCache.get(key);
+  if (!identity) {
+    identity = loadIdentity(app).then(({ name, pixels }) => {
+      if (!pixels) return { name, image: null };
+      const binary = atob(pixels);
+      if (binary.length !== 64 * 64 * 4) return { name, image: null };
+      const rgba = Uint8ClampedArray.from(binary, (value) => value.charCodeAt(0));
+      const canvas = document.createElement('canvas');
+      canvas.width = canvas.height = 64;
+      const context = canvas.getContext('2d');
+      if (!context) return { name, image: null };
+      context.putImageData(new ImageData(rgba, 64, 64), 0, 0);
+      return { name, image: canvas.toDataURL('image/png') };
+    }).catch(() => ({ name: null, image: null }));
+    if (iconCache.size >= 90) iconCache.delete(iconCache.keys().next().value!);
+    iconCache.set(key, identity);
+  }
+  void identity.then(({ name, image }) => {
+    if (!node.isConnected) return;
+    if (name) {
+      const label = node.querySelector<HTMLElement>('.app-label');
+      if (label) label.textContent = name;
+      node.ariaLabel = name;
+      node.dataset.tooltip = name;
+    }
+    if (image) {
+      const picture = element('img');
+      picture.alt = '';
+      picture.src = image;
+      node.firstChild?.replaceWith(picture);
+    }
   });
 }
 
@@ -540,10 +573,10 @@ function applicationItem(app: DesktopApp, pinnedItem = false) {
   launch.classList.add('app-launch');
   launch.dataset.tooltip = app.name;
   launch.lastElementChild?.classList.add('app-label');
+  attachIcon(launch, app);
   node.append(launch);
   const path = app.path;
   if (path) {
-    attachIcon(launch, path);
     const changePin = () => {
       if (pinnedItem) shortcuts = shortcuts.filter((item) => item !== path);
       else if (!shortcuts.includes(path) && shortcuts.length < 40) shortcuts.push(path);
@@ -622,7 +655,7 @@ function applications() {
   items.append(...shortcuts.map((path) => applicationItem({ name: basename(path).replace(/\.(lnk|exe)$/i, ''), path, window: null }, true)));
   if (!shortcuts.length) {
     pins.classList.add('pins-empty');
-    items.append(element('p', 'quiet', 'Drop or pin app shortcuts here.'));
+    items.append(element('p', 'quiet', 'Pin your favourite apps for one-click access. Drag an app shortcut here, or pin it from Running applications.'));
   }
   const running = element('section', 'card stack');
   const windows = element('div', 'app-items');
@@ -651,13 +684,20 @@ function quickActions() {
     ['Bluetooth', 'bluetooth', 'bluetooth'],
     ['Region capture', 'region', 'region'],
     ['Full screenshot', 'screenshot', 'screenshot'],
-    ['Record app', 'record', 'record'],
+    ['OBS Studio', 'obs', 'record'],
     ['Display', 'display', 'system'],
   ];
   return entries.map(([label, id, glyph]) => {
-    const item = button(label, () => action(id), glyph);
+    const item = button(label, () => {
+      if (id === 'obs') {
+        if (section !== 'productivity') { section = 'productivity'; render(); }
+        const panel = recordingStatus();
+        content.querySelector('.productivity-tools')?.after(panel);
+        panel.scrollIntoView({ block: 'nearest' });
+      } else action(id);
+    }, glyph);
     item.classList.add('quick-action');
-    if (id === 'record') item.dataset.tooltip = 'Start or stop Xbox Game Bar recording for the active app (Win + Alt + R)';
+    if (id === 'obs') item.dataset.tooltip = 'Connect to OBS Studio using its WebSocket server';
     if (id === 'screenshot') item.dataset.tooltip = 'Save a desktop screenshot to Windows Pictures';
     return item;
   });
@@ -665,7 +705,7 @@ function quickActions() {
 
 function productivity() {
   const wrapper = element('div', 'stack');
-  const tools = element('section', 'card action-row');
+  const tools = element('section', 'card productivity-tools');
   tools.append(...quickActions().slice(2, 5));
   if (eyedropper) {
     const colorButton = button('Pick colour', () => {
@@ -677,9 +717,10 @@ function productivity() {
         if (!(error instanceof DOMException && error.name === 'AbortError')) info(error);
       }).finally(() => { externalControl = false; syncInteraction(); });
     }, 'colour');
+    colorButton.classList.add('quick-action');
     tools.append(colorButton);
   }
-  wrapper.append(tools, fileShelf(), searchApplications());
+  wrapper.append(tools, quickNote(), searchApplications());
   if (settings.clipboard) {
     const card = element('section', 'card stack');
     const header = element('div', 'action-row');
@@ -702,24 +743,245 @@ function productivity() {
     wrapper.append(card);
     poll(async () => showClips(await desktop<string[]>('clipboard')), 1400);
   } else {
-    wrapper.append(element('p', 'quiet', 'Enable clipboard history in RefractPlayer settings.'));
+    const card = element('section', 'card clipboard-disabled');
+    card.append(icon('shelf'), element('div', 'clipboard-copy', 'Clipboard history'), element('p', 'quiet', 'Keep copied text close at hand.'), button('Enable', () => channel.postMessage({ type: 'enable-clipboard' } satisfies IslandMessage), 'settings'));
+    wrapper.append(card);
   }
   return wrapper;
 }
 
-type Metrics = { idle: number; total: number; memory: number; battery: number | null; charging: boolean; plugged_in: boolean };
+let obsSocket: WebSocket | undefined;
+let obsRequest = 0;
+const obsRequests = new Map<string, (value: any) => void>();
+let obsPanel: HTMLElement | undefined;
+let obsReplayEnabled = false;
+function obsSend(requestType: string, requestData: Record<string, unknown> = {}) {
+  if (!obsSocket || obsSocket.readyState !== WebSocket.OPEN) return Promise.reject(new Error('Connect to OBS first.'));
+  const requestId = `refract-${++obsRequest}`;
+  return new Promise<any>((resolve, reject) => {
+    const timer = window.setTimeout(() => { obsRequests.delete(requestId); reject(new Error('OBS did not respond.')); }, 4500);
+    obsRequests.set(requestId, (response) => {
+      clearTimeout(timer);
+      if (response.requestStatus?.result) resolve(response.responseData ?? {});
+      else reject(new Error(`${requestType} failed${response.requestStatus?.code ? ` (OBS code ${response.requestStatus.code})` : ''}${response.requestStatus?.comment ? `: ${response.requestStatus.comment}` : '.'}`));
+    });
+    obsSocket!.send(JSON.stringify({ op: 6, d: { requestType, requestId, requestData } }));
+  });
+}
+function recordingStatus() {
+  if (obsPanel) return obsPanel;
+  const card = element('section', 'card obs-panel');
+  obsPanel = card;
+  const summary = element('div', 'obs-summary');
+  const configuration = element('div', 'obs-configuration');
+  configuration.hidden = true;
+  const configure = button('OBS connection settings', () => {
+    configuration.hidden = !configuration.hidden;
+    configure.ariaExpanded = String(!configuration.hidden);
+  }, 'settings', true);
+  configure.ariaExpanded = 'false';
+  const endpoint = element('input', 'glass-input obs-endpoint');
+  endpoint.value = localStorage.getItem('refract-island-obs-endpoint') || 'ws://127.0.0.1:4455';
+  endpoint.placeholder = 'ws://127.0.0.1:4455';
+  endpoint.ariaLabel = 'OBS WebSocket address';
+  endpoint.autocomplete = 'off';
+  const password = element('input', 'glass-input obs-password');
+  password.type = 'password'; password.placeholder = 'OBS WebSocket password'; password.ariaLabel = 'OBS WebSocket password';
+  password.autocomplete = 'current-password';
+  const statusLine = element('span', 'quiet obs-status', 'OBS disconnected');
+  let recordActive = false;
+  let recordPaused = false;
+  let recordBusy = false;
+  let recordVersion = 0;
+  let recordingTimer = 0;
+  let statusPending = false;
+  const connect = button('Connect', () => {
+    localStorage.setItem('refract-island-obs-endpoint', endpoint.value.trim());
+    window.clearInterval(recordingTimer);
+    obsSocket?.close(); obsSocket = undefined;
+    let socket: WebSocket;
+    try { socket = new WebSocket(endpoint.value.trim()); } catch { statusLine.textContent = 'Invalid WebSocket address. Use a ws:// or wss:// URL.'; return; }
+    obsSocket = socket;
+    let stage: 'connecting' | 'hello' | 'identify' | 'connected' = 'connecting';
+    let failure = '';
+    const policyViolation = (event: SecurityPolicyViolationEvent) => {
+      if (event.effectiveDirective === 'connect-src' && obsSocket === socket && stage === 'connecting') {
+        failure = 'The application security policy blocked the OBS WebSocket connection.';
+      }
+    };
+    document.addEventListener('securitypolicyviolation', policyViolation);
+    const timeout = window.setTimeout(() => {
+      if (stage === 'connected' || obsSocket !== socket) return;
+      failure = stage === 'connecting' ? 'Timed out opening the OBS WebSocket. Check the address and server.' : 'OBS did not complete the WebSocket handshake.';
+      socket.close();
+    }, 10000);
+    statusLine.textContent = 'Connecting to OBS…';
+    socket.onopen = () => { stage = 'hello'; };
+    socket.onmessage = async ({ data }) => {
+      if (obsSocket !== socket) return;
+      let message: any;
+      try { message = JSON.parse(String(data)); } catch {
+        failure = 'OBS sent an invalid WebSocket message. Check that the address points to an OBS WebSocket v5 server.';
+        socket.close(); return;
+      }
+      if (message.op === 0) {
+        stage = 'identify';
+        const identify: Record<string, unknown> = { rpcVersion: 1 };
+        const secret = password.value;
+        if (message.d.authentication && secret) {
+          try {
+            const encoder = new TextEncoder();
+            const digest = async (text: string) => new Uint8Array(await crypto.subtle.digest('SHA-256', encoder.encode(text)));
+            const base64 = (bytes: Uint8Array) => btoa(String.fromCharCode(...bytes));
+            const authSecret = base64(await digest(secret + message.d.authentication.salt));
+            identify.authentication = base64(await digest(authSecret + message.d.authentication.challenge));
+          } catch {
+            failure = 'Could not calculate OBS authentication in this WebView.';
+            socket.close(); return;
+          }
+        } else if (message.d.authentication) { failure = 'Enter the OBS WebSocket password.'; socket.close(); return; }
+        if (obsSocket !== socket || socket.readyState !== WebSocket.OPEN) return;
+        identify.eventSubscriptions = 128;
+        socket.send(JSON.stringify({ op: 1, d: identify }));
+      } else if (message.op === 2) {
+        stage = 'connected';
+        clearTimeout(timeout);
+        endpoint.hidden = password.hidden = connect.hidden = true;
+        controls.hidden = false;
+        configuration.hidden = true;
+        configure.ariaExpanded = 'false';
+        disconnect.hidden = false;
+        record.disabled = true;
+        password.value = '';
+        statusLine.textContent = 'Connected · checking recording status…';
+        window.clearInterval(recordingTimer);
+        recordingTimer = window.setInterval(() => {
+          if (obsSocket !== socket || statusPending) return;
+          statusPending = true;
+          const version = recordVersion;
+          void obsSend('GetRecordStatus').then((state) => {
+            if (obsSocket === socket && version === recordVersion) setObsStatus(state);
+          }).catch(() => {}).finally(() => { statusPending = false; });
+        }, 1000);
+        try {
+          const version = recordVersion;
+          const recordState = await obsSend('GetRecordStatus');
+          if (obsSocket === socket && version === recordVersion) setObsStatus(recordState);
+        } catch (error) { statusLine.textContent = String(error); }
+        try {
+          const replayState = await obsSend('GetReplayBufferStatus');
+          if (obsSocket === socket) { obsReplayEnabled = !!replayState.outputActive; replay.disabled = !obsReplayEnabled; }
+        } catch { /* The replay buffer may be unavailable in OBS. */ }
+      } else if (message.op === 7) {
+        const resolve = obsRequests.get(message.d.requestId);
+        if (resolve) { obsRequests.delete(message.d.requestId); resolve(message.d); }
+      }
+      else if (message.op === 5 && message.d.eventType === 'RecordStateChanged') {
+        const outputState = message.d.eventData.outputState;
+        if (outputState === 'OBS_WEBSOCKET_OUTPUT_STARTED') setObsStatus({ outputActive: true, outputPaused: false });
+        else if (outputState === 'OBS_WEBSOCKET_OUTPUT_STOPPED') setObsStatus({ outputActive: false, outputPaused: false });
+        else if (outputState === 'OBS_WEBSOCKET_OUTPUT_PAUSED') setObsStatus({ outputActive: true, outputPaused: true });
+        else if (outputState === 'OBS_WEBSOCKET_OUTPUT_RESUMED') setObsStatus({ outputActive: true, outputPaused: false });
+      }
+      else if (message.op === 5 && message.d.eventType === 'ReplayBufferStateChanged') {
+        obsReplayEnabled = !!message.d.eventData.outputActive;
+        replay.disabled = !obsReplayEnabled;
+      }
+    };
+    socket.onclose = (event) => {
+      clearTimeout(timeout);
+      document.removeEventListener('securitypolicyviolation', policyViolation);
+      if (obsSocket !== socket) return;
+      window.clearInterval(recordingTimer);
+      obsSocket = undefined;
+      endpoint.hidden = password.hidden = connect.hidden = false;
+      controls.hidden = true;
+      disconnect.hidden = true;
+      obsReplayEnabled = false;
+      recordBusy = false;
+      if (failure) statusLine.textContent = failure;
+      else if (event.code === 4009) statusLine.textContent = 'OBS rejected the WebSocket password (authentication failed).';
+      else if (event.code === 4010) statusLine.textContent = 'OBS rejected the WebSocket RPC version; OBS WebSocket v5 is required.';
+      else if (stage === 'connecting') statusLine.textContent = 'WebSocket connection failed before reaching OBS. Check the address, server, firewall, and WebView security policy.';
+      else if (stage !== 'connected') statusLine.textContent = `OBS closed the connection during the ${stage === 'hello' ? 'Hello' : 'authentication'} handshake (code ${event.code}).`;
+      else statusLine.textContent = `Disconnected from OBS (code ${event.code}).`;
+    };
+  });
+  const controls = element('div', 'obs-controls');
+  controls.hidden = true;
+  const changeRecording = async (request: string, active: boolean, paused: boolean) => {
+    if (recordBusy) return;
+    const socket = obsSocket;
+    recordBusy = true;
+    record.disabled = pause.disabled = stop.disabled = true;
+    try {
+      await obsSend(request);
+      if (obsSocket === socket) setObsStatus({ outputActive: active, outputPaused: paused });
+    } catch (error) {
+      if (obsSocket === socket) {
+        const message = String(error);
+        try { setObsStatus(await obsSend('GetRecordStatus')); } catch { /* Keep the last known state. */ }
+        statusLine.textContent = message;
+      }
+    } finally {
+      if (obsSocket === socket) {
+        recordBusy = false;
+        record.disabled = pause.disabled = stop.disabled = false;
+      }
+    }
+  };
+  const record = button('Start recording', () => changeRecording('StartRecord', true, false), 'record', true);
+  const pause = button('Pause recording', () => changeRecording(recordPaused ? 'ResumeRecord' : 'PauseRecord', true, !recordPaused), 'pause', true);
+  const stop = button('Stop recording', () => changeRecording('StopRecord', false, false), 'stop', true);
+  const replay = button('Save replay', async () => {
+    try { await obsSend('SaveReplayBuffer'); statusLine.textContent = 'Replay buffer saved.'; }
+    catch (error) { statusLine.textContent = String(error); }
+  }, 'shelf');
+  const setObsStatus = (state: any) => {
+    recordVersion++;
+    recordActive = !!state.outputActive;
+    recordPaused = !!state.outputPaused;
+    record.hidden = recordActive;
+    record.disabled = recordBusy;
+    pause.hidden = stop.hidden = !recordActive;
+    pause.firstElementChild?.replaceWith(icon(state.outputPaused ? 'play' : 'pause'));
+    pause.ariaLabel = pause.dataset.tooltip = state.outputPaused ? 'Resume recording' : 'Pause recording';
+    replay.disabled = !obsReplayEnabled;
+    const seconds = Math.floor(Math.max(0, Number(state.outputDuration) || 0) / 1000);
+    const duration = [Math.floor(seconds / 3600), Math.floor(seconds / 60) % 60, seconds % 60]
+      .map((part) => String(part).padStart(2, '0')).join(':');
+    statusLine.textContent = `Connected · ${recordActive ? recordPaused ? 'paused' : 'recording' : 'ready'}${recordActive ? ` · ${duration}` : ''}`;
+  };
+  pause.hidden = stop.hidden = true;
+  replay.disabled = true;
+  const disconnect = button('Disconnect', () => obsSocket?.close());
+  disconnect.hidden = true;
+  controls.append(record, pause, stop);
+  summary.append(icon('record'), statusLine, controls, configure);
+  configuration.append(endpoint, password, connect, replay, disconnect);
+  card.append(summary, configuration);
+  return card;
+}
+
+type Metrics = { idle: number; total: number; memory: number; memory_used: number; memory_total: number; battery: number | null; charging: boolean; plugged_in: boolean };
 
 function system() {
   const layout = element('div', 'system-grid');
   const time = element('section', 'card stack');
   const clock = element('p', 'clock');
+  const date = element('p', 'system-date');
   const month = element('h2');
   const calendar = element('div', 'calendar');
-  time.append(clock, month, calendar);
+  time.append(clock, date, month, calendar);
   const card = element('section', 'card stack');
   const cpu = element('span');
   const ram = element('span');
   const battery = element('span');
+  const cpuBar = element('div', 'metric-bar');
+  const memoryBar = element('div', 'metric-bar');
+  const cpuFill = element('span');
+  const memoryFill = element('span');
+  cpuBar.append(cpuFill); memoryBar.append(memoryFill);
   const metric = (label: string, value: HTMLElement) => {
     const line = element('div', 'metric');
     line.append(element('span', 'quiet', label), value);
@@ -727,13 +989,14 @@ function system() {
   };
   const batteryRow = metric('Battery', battery);
   batteryRow.hidden = true;
-  card.append(metric('CPU', cpu), metric('Memory', ram), batteryRow, quickActions()[0]);
+  card.append(metric('CPU', cpu), cpuBar, metric('Memory', ram), memoryBar, batteryRow, quickActions()[0]);
   layout.append(time, card);
   let lastDate = '';
   let previous: Metrics | undefined;
   poll(async () => {
     const now = new Date();
     clock.textContent = now.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    date.textContent = now.toLocaleDateString([], { weekday: 'long', day: 'numeric', month: 'long' });
     if (lastDate !== now.toDateString()) {
       lastDate = now.toDateString();
       month.textContent = now.toLocaleDateString([], { month: 'long', year: 'numeric' });
@@ -754,7 +1017,10 @@ function system() {
     const delta = sample.total - (previous?.total ?? sample.total);
     cpu.textContent = delta > 0 && previous ? `${Math.round(100 * (1 - (sample.idle - previous.idle) / delta))}%` : 'Sampling…';
     previous = sample;
-    ram.textContent = `${sample.memory}%`;
+    const gib = (value: number) => `${(value / (1024 ** 3)).toFixed(1)} GB`;
+    ram.textContent = `${sample.memory}% · ${gib(sample.memory_used)} / ${gib(sample.memory_total)}`;
+    cpuFill.style.width = `${Math.max(0, Math.min(100, Number.parseInt(cpu.textContent) || 0))}%`;
+    memoryFill.style.width = `${sample.memory}%`;
     batteryRow.hidden = sample.battery === null;
     battery.textContent = `${sample.battery}%${sample.charging ? ' · Charging' : sample.plugged_in ? ' · Plugged in' : ''}`;
   }, 2000);
@@ -773,7 +1039,7 @@ function home() {
     grid.append(quick);
   }
   if (enabled('audio')) grid.append(audioCard());
-  if (enabled('productivity')) grid.append(fileShelf());
+  if (enabled('productivity')) grid.append(quickNote());
   if (!grid.children.length) grid.append(element('p', 'card empty-home', 'Choose modules in RefractPlayer settings.'));
   return grid;
 }
@@ -850,7 +1116,7 @@ window.addEventListener('keydown', (event) => {
 shell.addEventListener('pointerdown', (event) => {
   if (!(event.target instanceof HTMLInputElement)) return;
   const input = event.target;
-  if (input.type === 'search') {
+  if (['search', 'text', 'password'].includes(input.type)) {
     void interact('focus').then(() => { input.focus(); syncInteraction(); }).catch(info);
   }
   if (input.type === 'range') {
@@ -881,7 +1147,7 @@ type FileDrop =
   | { type: 'drop'; position: { x: number; y: number }; paths: string[] };
 window.addEventListener('refract-island-drag', (event) => {
   const { detail: payload } = event as CustomEvent<FileDrop>;
-  const target = content.querySelector<HTMLElement>(section === 'applications' ? '.pins' : '.shelf');
+  const target = section === 'applications' ? content.querySelector<HTMLElement>('.pins') : null;
   if (!target || !visible) return;
   if (payload.type === 'leave') { target.classList.remove('is-drop'); return; }
   const bounds = target.getBoundingClientRect();
@@ -890,25 +1156,19 @@ window.addEventListener('refract-island-drag', (event) => {
   const inside = x >= bounds.left && x < bounds.right && y >= bounds.top && y < bounds.bottom;
   target.classList.toggle('is-drop', inside && payload.type === 'over');
   if (!inside || payload.type !== 'drop') return;
-  if (section === 'applications') {
-    const apps = payload.paths.filter((path) => /\.(lnk|exe)$/i.test(path));
-    if (!apps.length) { info('Drop a Windows shortcut or executable.'); return; }
-    shortcuts = [...new Set([...shortcuts, ...apps])].slice(0, 40);
-    saveShortcuts();
-    render();
-  } else {
-    updateShelf([...new Set([...shelf, ...payload.paths])].slice(0, 40));
-  }
+  const apps = payload.paths.filter((path) => /\.(lnk|exe)$/i.test(path));
+  if (!apps.length) { info('Drop a Windows shortcut or executable.'); return; }
+  shortcuts = [...new Set([...shortcuts, ...apps])].slice(0, 40);
+  saveShortcuts();
+  render();
 });
-const [initialShelf, [shown]] = await Promise.all([
-  desktop<string[]>('shelf'),
-  invoke<[boolean, boolean]>('island_status'),
-]);
-shelf = initialShelf;
-if (visible && shelf.length) render();
+const [shown] = await invoke<[boolean, boolean]>('island_status');
 if (shown) requestAnimationFrame(() => phase('shown'));
 window.addEventListener('pagehide', () => {
   phase('hidden');
+  obsSocket?.close();
+  obsSocket = undefined;
+  obsRequests.clear();
   notchObserver.disconnect();
   channel.close();
 }, { once: true });

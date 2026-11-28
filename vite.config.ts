@@ -15,6 +15,7 @@ export default defineConfig(({ command, isPreview }) => {
   const wsHost = hmrHost.includes(":") && !hmrHost.startsWith("[") ? `[${hmrHost}]` : hmrHost;
   const hmrPort = host ? 1421 : Number(devUrl.port);
   const nonce = crypto.randomUUID();
+  // Keep the dev WebView's connection policy aligned with the packaged app.
   const productionCsp = tauriConfig.app.security.csp;
   const devCsp = {
     ...productionCsp,

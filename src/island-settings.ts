@@ -33,11 +33,10 @@ export function setupIslandSettings(
   }
 
   function publishTint(includeArtwork = false) {
-    const playing = audio && !audio.paused;
     channel?.postMessage({
       type: 'tint',
-      value: playing ? audio.dataset.coverTint ?? '' : '',
-      artwork: includeArtwork ? (playing ? audio.dataset.cover ?? '' : '') : undefined,
+      value: audio?.dataset.coverTint ?? '',
+      artwork: includeArtwork ? audio?.dataset.cover ?? '' : undefined,
     } satisfies IslandMessage);
   }
 
@@ -67,7 +66,12 @@ export function setupIslandSettings(
     subscriptions = new AbortController();
     channel = new BroadcastChannel('refract-island-v1');
     channel.onmessage = ({ data }: MessageEvent<IslandMessage>) => {
-      if (data.type === 'subscribe' || data.type === 'request') {
+      if (data.type === 'enable-clipboard') {
+        if (!settings.clipboard) {
+          settings = { ...settings, clipboard: true };
+          apply(true);
+        }
+      } else if (data.type === 'subscribe' || data.type === 'request') {
         subscribed = true;
         artworkDirty = lyricsDirty = true;
         publish();

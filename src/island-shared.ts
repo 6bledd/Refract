@@ -73,6 +73,7 @@ export type MusicSnapshot = {
 
 export type IslandMessage =
   | { type: 'subscribe' | 'unsubscribe' | 'request' }
+  | { type: 'enable-clipboard' }
   | { type: 'request-tint' }
   | { type: 'tint'; value: string; artwork?: string }
   | { type: 'spectrum'; samples: Uint8Array | null }
