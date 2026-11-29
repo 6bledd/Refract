@@ -144,6 +144,7 @@ struct DownloadedTrack {
     path: String,
     title: String,
     artist: String,
+    album: String,
     duration: Option<f64>,
     artwork_data_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1210,6 +1211,7 @@ fn fallback_downloaded_track(path: &Path) -> DownloadedTrack {
         path: path.to_string_lossy().into_owned(),
         title: title.to_string(),
         artist: artist.to_string(),
+        album: String::new(),
         duration: None,
         artwork_data_url: None,
         artwork_url: None,
@@ -1272,6 +1274,7 @@ for p in sys.argv[1:]:
                 return ""
             result["title"] = first(["TIT2", "title", name_tag])
             result["artist"] = first(["TPE1", "artist", artist_tag])
+            result["album"] = first(["TALB", "album", chr(0xa9) + "alb"])
             result["duration"] = getattr(getattr(audio, "info", None), "length", None)
             pictures = getattr(audio, "pictures", [])
             image = pictures[0].data if pictures else None
@@ -1311,6 +1314,7 @@ print(json.dumps(items))"#;
                 path: path.to_string_lossy().into_owned(),
                 title: value_string(value, &["title"]).filter(|value| !value.trim().is_empty()).unwrap_or(fallback.title),
                 artist: value_string(value, &["artist"]).filter(|value| !value.trim().is_empty()).unwrap_or(fallback.artist),
+                album: value_string(value, &["album"]).unwrap_or_default(),
                 duration: value.get("duration").and_then(Value::as_f64),
                 artwork_data_url: value_string(value, &["artwork_data_url"]),
                 artwork_url: fallback.artwork_url,
@@ -1537,6 +1541,7 @@ if audio is not None:
         return ""
     result["title"] = first(["TIT2", "title", "©nam"])
     result["artist"] = first(["TPE1", "artist", "©ART"])
+    result["album"] = first(["TALB", "album", chr(0xa9) + "alb"])
     result["duration"] = getattr(getattr(audio, "info", None), "length", None)
     pictures = getattr(audio, "pictures", [])
     image = pictures[0].data if pictures else None
@@ -1577,6 +1582,7 @@ print(json.dumps(result))"#;
         path: String::new(),
         title: value_string(&metadata, &["title"]).filter(|value| !value.trim().is_empty()).unwrap_or_else(|| fallback_title.to_string()),
         artist: value_string(&metadata, &["artist"]).unwrap_or_default(),
+        album: value_string(&metadata, &["album"]).unwrap_or_default(),
         duration: metadata.get("duration").and_then(Value::as_f64),
         artwork_data_url: value_string(&metadata, &["artwork_data_url"]),
         artwork_url: None,
@@ -1751,11 +1757,29 @@ print(json.dumps(result))
     serde_json::from_slice(&output.stdout).map_err(|_| "LRCLIB returned an unexpected response.".into())
 }
 
+#[cfg(windows)]
+mod smtc;
 mod island;
 #[cfg(windows)]
 mod island_audio;
 #[cfg(windows)]
 mod island_desktop;
+
+#[tauri::command]
+fn smtc_update(state: String, position: f64, duration: f64) -> Result<(), String> {
+    #[cfg(windows)]
+    return smtc::update(&state, position, duration);
+    #[cfg(not(windows))]
+    { let _ = (state, position, duration); Ok(()) }
+}
+
+#[tauri::command]
+async fn smtc_metadata(title: String, artist: String, album: String, artwork: Option<String>) -> Result<(), String> {
+    #[cfg(windows)]
+    return smtc::metadata(&title, &artist, &album, artwork.as_deref()).await;
+    #[cfg(not(windows))]
+    { let _ = (title, artist, album, artwork); Ok(()) }
+}
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -1788,6 +1812,8 @@ pub fn run() {
     builder
         .plugin(tauri_plugin_opener::init())
         .invoke_handler(tauri::generate_handler![
+            smtc_update,
+            smtc_metadata,
             island::island_displays,
             island::island_status,
             island::island_configure,
@@ -1809,6 +1835,8 @@ pub fn run() {
             lookup_lrclib,
         ])
         .setup(|_app| {
+            #[cfg(windows)]
+            if let Err(error) = smtc::initialize(_app.handle()) { eprintln!("SMTC initialization failed: {error}"); }
             if let Err(error) = ensure_discord_client_connected() {
                 eprintln!("Discord IPC connection unavailable at startup: {error}");
             }
