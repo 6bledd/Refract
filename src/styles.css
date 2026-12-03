@@ -18,11 +18,13 @@ body {
   user-select: none;
 }
 
-#root {
-  height: 100vh;
-  max-height: 100vh;
+.window-background {
+  position: fixed;
+  inset: 0;
   overflow: hidden;
   border-radius: 22px;
+  clip-path: inset(0 round 22px);
+  pointer-events: none;
 }
 
 .app-background-video {
@@ -39,7 +41,7 @@ body {
   transition: opacity 180ms ease, filter 180ms ease;
 }
 .app-background-video:not([hidden]) { display: block; }
-body.has-background-video::before { opacity: 0; }
+body.has-background-video .window-background::before { opacity: 0; }
 
 
 .app-container {

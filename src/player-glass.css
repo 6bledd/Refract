@@ -1,4 +1,4 @@
-.refract-backdrop::before {
+:is(.refract-backdrop:not(body), .window-background)::before {
   position: fixed;
   z-index: 0;
   inset: -24px;
@@ -8,7 +8,7 @@
   transition: background-image 500ms ease, opacity 180ms ease, filter 180ms ease;
 }
 
-.refract-backdrop.has-album-cover::before {
+:is(.refract-backdrop:not(body).has-album-cover, body.has-album-cover .window-background)::before {
   background-image: radial-gradient(ellipse at 24% 28%, var(--album-glow, transparent), transparent 58%), linear-gradient(rgba(14, 15, 20, 0.48), rgba(14, 15, 20, 0.66)), var(--album-cover);
   background-position: center;
   background-size: cover;

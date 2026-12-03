@@ -11,7 +11,12 @@ export function setupIslandSettings(
 ) {
   const panel = document.querySelector<HTMLElement>('#settings-island');
   if (!panel) return;
-  let settings = readIsland(read(islandKey, ''));
+  const storedSettings = read(islandKey, '');
+  let settings = readIsland(storedSettings);
+  // Persist the migration so removed Dynamic Island options do not linger.
+  if (/"(?:appearance|dynamicGlass|dynamicAlbumAccent|dynamicAlbumBackground|dynamicOpacity|dynamicOffset|dynamicLyrics|dynamicInlineLyrics|dynamicIdleClock)"\s*:/.test(storedSettings)) {
+    store(islandKey, JSON.stringify(settings));
+  }
   let channel: BroadcastChannel | undefined;
   let subscriptions: AbortController | undefined;
   let subscribed = false;

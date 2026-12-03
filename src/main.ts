@@ -1,4 +1,5 @@
 import { createPlayerIcon } from './player-icons';
+import { setupWindowsMediaSession } from './windows-media-session';
 import { artworkAccent, artworkGlow } from './artwork-colour';
 import { bindSeekVisual } from './player-seek';
 import { buildLyricLines, createLyricRenderer, scrollToLyric } from './lyric-renderer';
@@ -8,7 +9,6 @@ import { Channel, convertFileSrc, invoke } from '@tauri-apps/api/core';
 import { chooseLyricMatch, fetchLrcLib, fetchLrcMux, readLyricPreferences, type LyricMatch, type LyricWord } from './lyrics-sources';
 import { recordingKey, recordingKeyFromFilename } from './import-recordings';
 import { setupIslandSettings } from './island-settings';
-import { listen } from '@tauri-apps/api/event';
 
 type ImportTrack = {
   title: string;
@@ -2172,55 +2172,7 @@ function initializeControls() {
       : position < 0 ? 0 : (position + direction + playable.length) % playable.length;
     void selectTrack(playable[nextPosition].index, playlist?.id ?? null);
   };
-  // Windows owns a native media session; the audio element remains the source of truth.
-  if (audio) {
-    let metadataRevision = 0;
-    let metadataQueue = Promise.resolve();
-    let updateQueue = Promise.resolve();
-    const publishState = () => {
-      const state = currentTrack < 0 || !audio.currentSrc || audio.ended ? 'stopped' : audio.paused ? 'paused' : 'playing';
-      const position = Number.isFinite(audio.currentTime) ? audio.currentTime : 0;
-      const duration = Number.isFinite(audio.duration) ? audio.duration : 0;
-      updateQueue = updateQueue.then(() => invoke<void>('smtc_update', { state, position, duration })).catch(console.error);
-    };
-    const publishMetadata = () => {
-      const revision = ++metadataRevision;
-      const track = tracks[currentTrack];
-      const cover = audio.dataset.cover;
-      void (async () => {
-        let artwork: string | null = null;
-        if (cover) {
-          try {
-            const blob = await (await fetch(cover)).blob();
-            artwork = await new Promise<string>((resolve, reject) => {
-              const reader = new FileReader();
-              reader.onload = () => resolve(String(reader.result).split(',')[1] ?? '');
-              reader.onerror = reject;
-              reader.readAsDataURL(blob);
-            });
-          } catch (error) { console.error('Could not load SMTC artwork:', error); }
-        }
-        if (revision !== metadataRevision) return;
-        metadataQueue = metadataQueue.then(() => revision === metadataRevision ? invoke<void>('smtc_metadata', {
-          title: track?.title ?? '', artist: track?.artist ?? '', album: track?.album ?? '', artwork,
-        }) : undefined).catch(console.error);
-      })();
-    };
-    for (const event of ['playing', 'pause', 'ended', 'loadedmetadata', 'durationchange', 'seeked', 'emptied']) audio.addEventListener(event, publishState);
-    audio.addEventListener('loadstart', publishMetadata);
-    new MutationObserver(publishMetadata).observe(audio, { attributes: true, attributeFilter: ['data-cover'] });
-    window.setInterval(publishState, 2000);
-    void listen<[string, number]>('smtc-command', ({ payload: [action, value] }) => {
-      switch (action) {
-        case 'play': if (audio.paused) { if (currentTrack < 0) advancePlayback(1); else void audio.play().catch(console.error); } break;
-        case 'pause': audio.pause(); break;
-        case 'next': advancePlayback(1); break;
-        case 'previous': advancePlayback(-1); break;
-        case 'seek': if (Number.isFinite(value) && Number.isFinite(audio.duration)) audio.currentTime = Math.max(0, Math.min(audio.duration, value)); break;
-      }
-    }).catch(console.error);
-    publishState();
-  }
+  if (audio) setupWindowsMediaSession(audio, () => tracks[currentTrack], advancePlayback);
   document.getElementById('previous-track')?.addEventListener('click', () => advancePlayback(-1));
   document.getElementById('next-track')?.addEventListener('click', () => advancePlayback(1));
   audio?.addEventListener('playing', () => {

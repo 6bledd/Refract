@@ -2945,7 +2945,7 @@ dependencies = [
 
 [[package]]
 name = "refract-player"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "base64 0.22.1",
  "discord-rich-presence",

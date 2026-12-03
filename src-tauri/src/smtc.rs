@@ -41,14 +41,16 @@ pub fn update(state: &str, position: f64, duration: f64) -> Result<(), String> {
     let status = match state { "playing" => MediaPlaybackStatus::Playing, "paused" => MediaPlaybackStatus::Paused, _ => MediaPlaybackStatus::Stopped };
     let result = || -> windows::core::Result<()> {
         controls.SetPlaybackStatus(status)?;
-        if duration.is_finite() && duration > 0.0 && position.is_finite() {
+        {
             let span = |seconds: f64| TimeSpan { Duration: (seconds * 10_000_000.0) as i64 };
+            let duration = if duration.is_finite() && duration > 0.0 { duration } else { 0.0 };
+            let position = if position.is_finite() { position.clamp(0.0, duration) } else { 0.0 };
             let timeline = SystemMediaTransportControlsTimelineProperties::new()?;
             timeline.SetStartTime(span(0.0))?;
             timeline.SetEndTime(span(duration))?;
             timeline.SetMinSeekTime(span(0.0))?;
             timeline.SetMaxSeekTime(span(duration))?;
-            timeline.SetPosition(span(position.clamp(0.0, duration)))?;
+            timeline.SetPosition(span(position))?;
             controls.UpdateTimelineProperties(&timeline)?;
         }
         Ok(())

@@ -35,8 +35,10 @@ export type IslandSettings = typeof islandDefaults;
 
 export function readIsland(value: string | null): IslandSettings {
   try {
-    const saved = JSON.parse(value ?? '{}') as Partial<IslandSettings>;
+    const saved = JSON.parse(value ?? '{}') as Partial<IslandSettings> & Record<string, unknown>;
     if (!saved || typeof saved !== 'object') return { ...islandDefaults };
+    // Discard settings belonging to the removed experimental island.
+    for (const key of ['appearance', 'dynamicGlass', 'dynamicAlbumAccent', 'dynamicAlbumBackground', 'dynamicOpacity', 'dynamicOffset', 'dynamicLyrics', 'dynamicInlineLyrics', 'dynamicIdleClock']) delete saved[key];
     const sections = Array.isArray(saved.sections) ? saved.sections.filter((item) => islandSections.includes(item)) : [];
     const disabled = Array.isArray(saved.disabled) ? saved.disabled.filter((item) => item !== 'home' && islandSections.includes(item)) : [];
     const settings = { ...islandDefaults, ...saved, sections: [...new Set([...sections, ...islandSections])], disabled };
